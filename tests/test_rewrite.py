@@ -44,6 +44,7 @@ from ar.rewrite import (
     ParagraphUpdate,
     PlanEntry,
     RerunTargets,
+    _diff_turn,
     _plan_block,
     _reuse_plan,
     check_fidelity,
@@ -1735,8 +1736,9 @@ def test_cli_rewrite_line_shows_batches_and_real_requests_on_a_retry(
     产物里 ``usage.requests`` 仍是**批数**（1），``retry_account.requests`` 才是真实 HTTP 次数（2）。
     """
     client = _FlakyChatClient(handler=sample_fake_handler, failures=1)
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch"
     )
 
     assert code == EXIT_OK, output
@@ -1754,7 +1756,10 @@ def test_cli_rewrite_writes_artifacts_and_check_passes(
 ) -> None:
     client = fake_chat_client(handler=sample_fake_handler)
 
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
+    code, output = run_cli_with_fake(
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch"
+    )
     assert code == EXIT_OK, output
     assert "decisions.json" in output and "rewritten.md" in output and "changes.json" in output
     assert "展开" in output and "保持" in output
@@ -1824,7 +1829,8 @@ def test_cli_check_negative_number_tampering(
         )
 
     client = fake_chat_client(handler=handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
     assert code == EXIT_OK, output
 
     # 只在临时副本上注入缺陷（交付产物本身不动）
@@ -2235,14 +2241,17 @@ def test_rerun_resets_fidelity_after_a_passing_check(
 ) -> None:
     """负向对照（契约 §11.2）：``check`` 把 ``checked`` 写成 true 后，局部重跑必须重置为 false。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的产物与重跑口径）
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
     assert code == EXIT_OK, output
     code, output = run_cli_with_fake(run_cli, rewrite_env, client, "check", "sample")
     assert code == EXIT_OK, output
     before_blocks = _blocks_of(rewrite_env.dirs, "sample")
     assert json.loads((rewrite_env.target / "changes.json").read_text(encoding="utf-8"))["fidelity"]["checked"] is True
 
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--only", "p002")
+    code, output = run_cli_with_fake(
+        run_cli, rewrite_env, client, "rewrite", "sample", "--batch", "--only", "p002"
+    )
     assert code == EXIT_OK, output
     assert "局部重跑" in output and "p002" in output
     fidelity = json.loads((rewrite_env.target / "changes.json").read_text(encoding="utf-8"))["fidelity"]
@@ -2286,7 +2295,8 @@ def test_cli_retry_failed_with_nothing_to_do_writes_nothing(
 ) -> None:
     """``--retry-failed`` 目标为空：打印 + 退出码 0 + **不写盘、不调模型**（连配置都不需要）。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的产物与重跑口径）
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
     assert code == EXIT_OK, output
     before = _artifacts(rewrite_env.dirs, "sample")
     calls_before = len(client.calls)
@@ -2313,9 +2323,10 @@ def test_cli_retry_failed_clears_the_failures_and_the_exit_code_returns_to_zero(
             raise RuntimeError("这一批的网关抖了（回归用例假模型）")
         return sample_fake_handler(messages)
 
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例靠 --max-chars-per-batch 切小批）
     code, output = run_cli_with_fake(
         run_cli, rewrite_env, fake_chat_client(handler=failing),
-        "rewrite", "sample", "--max-chars-per-batch", "40",
+        "rewrite", "sample", "--batch", "--max-chars-per-batch", "40",
     )
     assert code == EXIT_MODEL_PARTIAL, output
     meta = json.loads((rewrite_env.target / "decisions.json").read_text(encoding="utf-8"))["meta"]
@@ -2327,7 +2338,7 @@ def test_cli_retry_failed_clears_the_failures_and_the_exit_code_returns_to_zero(
 
     client = fake_chat_client(handler=sample_fake_handler)
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--retry-failed", "--max-chars-per-batch", "40"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--batch", "--retry-failed", "--max-chars-per-batch", "40"
     )
     assert code == EXIT_OK, output
     assert "局部重跑" in output and "改写完成" in output
@@ -2765,9 +2776,10 @@ def test_plan_missing_is_not_unplanned_and_keeps_the_exit_code(
         assert ids, "第一遍的提示词里应该有全篇段 id"
         return plan_handler(missing=(ids[-1],))(prompt)
 
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
     )
 
     assert code == EXIT_OK, output
@@ -2794,9 +2806,10 @@ def test_plan_first_rerun_with_only_reuses_the_stored_plan(
         plan_prompts.append(prompt)
         return plan_handler()(prompt)
 
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
     )
     assert code == EXIT_OK, output
     assert len(plan_prompts) == 1
@@ -2816,6 +2829,7 @@ def test_plan_first_rerun_with_only_reuses_the_stored_plan(
         "--reader",
         "local-default",
         "--plan-first",
+        "--batch",
         "--only",
         "p002",
     )
@@ -2881,9 +2895,10 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
         plan_prompts.append(prompt)
         return plan_handler(missing=("p002",))(prompt)
 
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
     )
     assert code == EXIT_OK, output
     assert len(plan_prompts) == 1
@@ -2899,6 +2914,7 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
         "--reader",
         "local-default",
         "--plan-first",
+        "--batch",
         "--only",
         "p002",
     )
@@ -2915,7 +2931,7 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
     # 再跑一段，这次**不带** --plan-first：旧计划里有 p001 ⇒ 照旧注入，命令行也说得清；
     # 上一轮「p002 注入不了」的点名必须被清掉（不许留成假账）
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--only", "p001"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch", "--only", "p001"
     )
     assert code == EXIT_OK, output
     assert "沿用既有产物里第一遍的计划照旧注入第二遍" in output, output
@@ -3210,3 +3226,364 @@ def test_plan_first_and_conversation_digest_can_be_combined(
     assert meta["plan_first"] is True and meta["conversation_digest"] is True
     assert len(meta["plan"]) == len(doc["paragraphs"])
     assert outcome.plan_first is True and outcome.conversation_digest is True
+
+# ------------------------------------- 逐段对话的 diff 回填（--conversation-diff） --
+def test_conversation_diff_puts_only_the_diff_in_the_transcript(fake_chat_client) -> None:
+    """开：上下文里只有「原文→改写」的 diff（没有 JSON 外壳）；关：与现状逐字一致。"""
+    doc = build_doc(FAKE_SOURCE)
+    calls: dict[str, list[list[dict[str, str]]]] = {"on": [], "off": []}
+
+    def handler_factory(key: str):
+        def handler(messages: list[dict[str, str]]) -> str:
+            calls[key].append([dict(message) for message in messages])
+            pid = prompt_ids(messages[-1]["content"])[0]
+            action = "expand" if pid == "p002" else "keep"
+            original = next(item["text"] for item in doc["paragraphs"] if item["id"] == pid)
+            return json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "paragraph": pid,
+                            "action": action,
+                            "why": {"profile": ["c01:unknown"], "note": "对话假依据"},
+                            "confidence": 0.8,
+                            # expand 的改写稿 = 原文 + 一句解释 ⇒ diff 里只有「＋ 那一句」
+                            "rewrite": original + "第二段补一句解释。" if action == "expand" else "",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        return handler
+
+    _d, _g, meta_on = planDecisions(
+        doc,
+        None,
+        {"reader": "tester"},
+        fake_chat_client(handler=handler_factory("on")),
+        source_id="fake-doc",
+        per_paragraph=True,
+        conversation=True,
+        concurrency=1,
+        validation_retries=0,
+        conversation_diff=True,
+    )
+    assert meta_on["conversation_diff"] is True
+    assert "conversation_digest" not in meta_on, "没开摘要就不许有那一格"
+    # 第 2 轮：system + 初始 user + 上一轮 assistant（diff）+ 本轮 user
+    first_turn = calls["on"][1][2]
+    assert first_turn["role"] == "assistant"
+    assert first_turn["content"] == "p001 keep", "keep 只写一行（双写正文是摘要模式的事）"
+    assert "why" not in first_turn["content"] and "confidence" not in first_turn["content"]
+    # 展开段：首行是字数账，下面是字符级片段；改写后的全文不在上下文里（它在固定前缀里）
+    expand_turn = calls["on"][2][4]["content"]
+    assert expand_turn == "p002 expand（+9/−0 字）\n＋ 第二段补一句解释。"
+    assert not expand_turn.startswith("{") and '"why"' not in expand_turn
+
+    _d2, _g2, meta_off = planDecisions(
+        doc,
+        None,
+        {"reader": "tester"},
+        fake_chat_client(handler=handler_factory("off")),
+        source_id="fake-doc",
+        per_paragraph=True,
+        conversation=True,
+        concurrency=1,
+        validation_retries=0,
+    )
+    assert "conversation_diff" not in meta_off, "关着时产物不许多个键"
+    raw_turn = calls["off"][1][2]["content"]
+    assert raw_turn.startswith("{") and '"why"' in raw_turn and '"confidence"' in raw_turn, (
+        "关着时必须仍把上一轮的原始 JSON 塞回去（行为与现状逐字一致）"
+    )
+    assert calls["off"][2][4]["content"].startswith("{"), "关着时展开段也仍是整段 JSON"
+
+
+def test_diff_turn_shapes_for_keep_illustrate_and_unchanged_text() -> None:
+    """三类形状：keep 一行 / illustrate 与「正文未改」各一行 / 真改了才列 ＋ － 片段。"""
+    assert (
+        _diff_turn({"id": "p001", "text": "第一段。"}, {"paragraph": "p001", "action": "keep"}, pid="p001")
+        == "p001 keep"
+    )
+    # illustrate 的正文与原文逐字节相同 ⇒ 只说「仅配图」，不列 diff
+    assert (
+        _diff_turn(
+            {"id": "p007", "text": "让模型给这一段配图。"},
+            {"paragraph": "p007", "action": "illustrate", "figure": {"kind": "mermaid", "source": "flowchart TD"}},
+            pid="p007",
+        )
+        == "p007 illustrate（正文未改，仅配图）"
+    )
+    # expand / compress 给了正文但与原文一样 ⇒ 「正文未改」（不编造 diff）
+    assert (
+        _diff_turn(
+            {"id": "p006", "text": "这一段很啰嗦。"},
+            {"paragraph": "p006", "action": "compress", "rewrite": "这一段很啰嗦。"},
+            pid="p006",
+        )
+        == "p006 compress（正文未改）"
+    )
+    # 真正加了字：首行是字数账，片段逐条列
+    assert (
+        _diff_turn(
+            {"id": "p005", "text": "马克思在 1859 年写的这一段。"},
+            {"paragraph": "p005", "action": "expand", "rewrite": "马克思在 1859 年写的这一段。这里补一句解释。"},
+            pid="p005",
+        )
+        == "p005 expand（+8/−0 字）\n＋ 这里补一句解释。"
+    )
+    # 删字与换字：字符级片段（换字拆成「删原文 + 增新文」两条，否则纯替换看不见）
+    assert (
+        _diff_turn(
+            {"id": "p005", "text": "甲乙丙丁"},
+            {"paragraph": "p005", "action": "compress", "rewrite": "甲乙丁"},
+            pid="p005",
+        )
+        == "p005 compress（+0/−1 字）\n－ 丙"
+    )
+    assert (
+        _diff_turn(
+            {"id": "p005", "text": "甲乙丙丁"},
+            {"paragraph": "p005", "action": "compress", "rewrite": "甲乙丙戊"},
+            pid="p005",
+        )
+        == "p005 compress（+1/−1 字）\n－ 丁\n＋ 戊"
+    )
+    # 没解析出决策：一句可读说明（不塞空行、不静默）
+    assert (
+        _diff_turn({"id": "p005", "text": "原文。"}, None, pid="p005")
+        == "p005 没有给出这一段的决策（按保持原文处理，继续下一段）"
+    )
+
+
+def test_diff_turn_truncates_fragments_and_counts_the_unlisted() -> None:
+    """单片段截到 160 字（超出补 …）；单段正文合计超 600 字 ⇒ 只留一行「还有 N 个片段未列出」。"""
+    # ① 单个 200 字的插入片段：截到 160 字 + …（计数仍是完整的 200）
+    one = _diff_turn(
+        {"id": "p005", "text": "开头。"},
+        {"paragraph": "p005", "action": "expand", "rewrite": "开头。" + "补" * 200},
+        pid="p005",
+    )
+    head, body = one.split("\n", 1)
+    assert head == "p005 expand（+200/−0 字）", "计数按完整片段算，不因截断变小"
+    assert body == "＋ " + "补" * 160 + "…"
+    assert len(body) == 163  # 「＋ 」 + 160 字 + 「…」
+
+    # ② 10 个 100 字的片段：前 5 个刚好塞进 600 字预算，其余 5 个只留计数行
+    original = "".join(f"锚{index}。" for index in range(10))
+    rewritten = "".join(f"锚{index}。" + "补" * 100 for index in range(10))
+    many = _diff_turn(
+        {"id": "p005", "text": original},
+        {"paragraph": "p005", "action": "expand", "rewrite": rewritten},
+        pid="p005",
+    ).split("\n")
+    assert many[0] == "p005 expand（+1000/−0 字）"
+    assert len(many) == 1 + 5 + 1, many
+    assert many[-1] == "…（还有 5 个片段未列出）"
+    assert len("\n".join(many[1:-1])) <= 600, "列出来的正文合计不许超 600 字"
+
+
+def test_cli_conversation_diff_requires_the_conversation_mode(run_cli, rewrite_env: SimpleNamespace) -> None:
+    """「--conversation-diff」缺了「--conversation」是用法错误（不静默忽略这个开关）。"""
+    code, output = run_cli(
+        "--data-dir",
+        str(rewrite_env.dirs.data),
+        "--config",
+        str(rewrite_env.config),
+        "rewrite",
+        "sample",
+        "--conversation-diff",
+    )
+    assert code == EXIT_USAGE, output
+    assert "--conversation-diff" in output and "--conversation" in output
+
+
+def test_cli_conversation_diff_and_digest_are_mutually_exclusive(
+    run_cli, rewrite_env: SimpleNamespace
+) -> None:
+    """两个开关同时给 ⇒ 退出码 2 +「两者只能选一个」。"""
+    code, output = run_cli(
+        "--data-dir",
+        str(rewrite_env.dirs.data),
+        "--config",
+        str(rewrite_env.config),
+        "rewrite",
+        "sample",
+        "--per-paragraph",
+        "--conversation",
+        "--conversation-diff",
+        "--conversation-digest",
+    )
+    assert code == EXIT_USAGE, output
+    assert "只能选一个" in output
+
+
+def test_conversation_diff_is_rejected_before_any_request(
+    dirs: SimpleNamespace, fake_chat_client
+) -> None:
+    """组合校验必须**早于任何请求**：缺 conversation / 与 digest 同给都不许先花钱。"""
+    doc = write_fake_doc(dirs)
+    client = fake_chat_client(handler=fake_handler_for(doc))
+    with pytest.raises(InputError) as excinfo:
+        run_rewrite(
+            "fake-doc",
+            dirs.data,
+            dirs.profiles,
+            "local-default",
+            client,
+            per_paragraph=True,
+            plan_first=True,
+            conversation_diff=True,
+        )
+    assert "conversation_diff" in str(excinfo.value)
+    assert client.calls == [], "校验不过时一个请求都不许发（第一遍打标也不行）"
+
+    client = fake_chat_client(handler=fake_handler_for(doc))
+    with pytest.raises(InputError) as excinfo:
+        run_rewrite(
+            "fake-doc",
+            dirs.data,
+            dirs.profiles,
+            "local-default",
+            client,
+            per_paragraph=True,
+            conversation=True,
+            concurrency=1,
+            conversation_digest=True,
+            conversation_diff=True,
+        )
+    assert "只能选一个" in str(excinfo.value)
+    assert client.calls == [], "两个都开也要在发请求之前拦住"
+
+
+def test_conversation_diff_is_recorded_in_meta_only_when_on(
+    fake_chat_client, dirs: SimpleNamespace
+) -> None:
+    """meta 里有「conversation_diff: true」（只在开时）；没开时这个键**不存在**（默认路径一位不多）。"""
+    write_fake_doc(dirs)
+    doc = build_doc(FAKE_SOURCE)
+    on = run_rewrite(
+        "fake-doc",
+        dirs.data,
+        dirs.profiles,
+        "local-default",
+        fake_chat_client(handler=fake_handler_for(doc)),
+        per_paragraph=True,
+        conversation=True,
+        concurrency=1,
+        validation_retries=0,
+        conversation_diff=True,
+    )
+    decisions_meta = json.loads(on.decisions_path.read_text(encoding="utf-8"))["meta"]
+    changes_meta = json.loads(on.changes_path.read_text(encoding="utf-8"))["meta"]
+    assert decisions_meta["conversation_diff"] is True
+    assert changes_meta["conversation_diff"] is True, "两份产物的 meta 要一致"
+    assert "conversation_digest" not in decisions_meta and "conversation_digest" not in changes_meta
+    assert on.conversation_diff is True and on.conversation_digest is False
+
+    # 关着（默认路径）：两份产物都不许多出这个键
+    off = run_rewrite(
+        "fake-doc",
+        dirs.data,
+        dirs.profiles,
+        "local-default",
+        fake_chat_client(handler=fake_handler_for(doc)),
+        per_paragraph=True,
+        conversation=True,
+        concurrency=1,
+        validation_retries=0,
+    )
+    for path in (off.decisions_path, off.changes_path):
+        meta = json.loads(path.read_text(encoding="utf-8"))["meta"]
+        assert "conversation_diff" not in meta, f"关着时 {path.name} 不许多个键"
+    assert off.conversation_diff is False and off.conversation_digest is False
+
+
+# ------------------------- 默认跑法：逐段对话 + diff 回填（2026-11-06，用户拍板） -------------------------
+def test_cli_default_run_mode_is_the_diff_conversation() -> None:
+    """不带任何跑法开关 = 逐段对话 + diff 回填；显式给了就完全按给的组合跑（不叠加默认值）。"""
+    from ar.cli import build_parser
+
+    parser = build_parser()
+
+    plain = parser.parse_args(["rewrite", "doc"])
+    assert plain.batch is False
+    assert plain.per_paragraph is True and plain.conversation is True, "默认必须是逐段对话"
+    assert plain.conversation_diff is True and plain.conversation_digest is False, "默认档只开 diff 回填"
+
+    # 显式逐段（不带对话）仍是独立逐段：老命令的行为不许被新默认值改掉
+    per = parser.parse_args(["rewrite", "doc", "--per-paragraph"])
+    assert per.per_paragraph is True and per.conversation is False and per.conversation_diff is False
+    # 显式摘要档仍在，且不叠加 diff（两者本来互斥）
+    digest = parser.parse_args(["rewrite", "doc", "--per-paragraph", "--conversation", "--conversation-digest"])
+    assert digest.conversation_digest is True and digest.conversation_diff is False
+    # 显式 --batch = 分批：四个跑法开关全关着（老的分批命令补这一个参数就回到原样）
+    batch = parser.parse_args(["rewrite", "doc", "--batch"])
+    assert batch.batch is True
+    assert not (batch.per_paragraph or batch.conversation or batch.conversation_digest or batch.conversation_diff)
+
+
+def test_cli_default_run_writes_the_diff_conversation_meta(
+    run_cli, rewrite_env: SimpleNamespace, fake_chat_client, sample_fake_handler
+) -> None:
+    """默认跑出来的产物 meta 如实记「逐段对话 + diff 回填」（planning_mode / conversation_diff / concurrency）。"""
+    client = fake_chat_client(handler=sample_fake_handler)
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+
+    assert code == EXIT_OK, output
+    assert "调度：逐段对话" in output and "上下文 diff" in output, output
+    assert len(client.calls) == 6, "逐段对话是「一段一次请求」：6 段 ⇒ 6 次（不是分批的 1 次）"
+
+    for name in ("decisions.json", "changes.json"):
+        meta = json.loads((rewrite_env.target / name).read_text(encoding="utf-8"))["meta"]
+        assert meta["planning_mode"] == "conversation", name
+        assert meta["conversation_diff"] is True, name
+        assert meta["concurrency"] == 1, name
+        assert "conversation_digest" not in meta, name
+    # 上一轮回填进上下文的是 diff（不是整段 JSON）：第 2 轮的 assistant 消息就是它
+    second_turn = client.calls[1][2]
+    assert second_turn["role"] == "assistant" and second_turn["content"] == "p001 keep", second_turn
+
+
+def test_cli_batch_is_mutually_exclusive_with_the_run_mode_switches(
+    run_cli, rewrite_env: SimpleNamespace
+) -> None:
+    """``--batch`` 与四个跑法开关同时给 ⇒ 退出码 2 + 点名互斥项（不静默取其一）。"""
+    for flags in (
+        ("--per-paragraph",),
+        ("--per-paragraph", "--conversation"),
+        ("--per-paragraph", "--conversation", "--conversation-digest"),
+        ("--per-paragraph", "--conversation", "--conversation-diff"),
+    ):
+        code, output = run_cli(
+            "--data-dir",
+            str(rewrite_env.dirs.data),
+            "--config",
+            str(rewrite_env.config),
+            "rewrite",
+            "sample",
+            "--batch",
+            *flags,
+        )
+        assert code == EXIT_USAGE, (flags, output)
+        assert "互斥" in output and "--batch" in output, (flags, output)
+        assert not (rewrite_env.target / "rewritten.md").exists(), f"{flags}：用法错误不许写盘"
+
+
+def test_cli_batch_still_records_the_batch_planning_mode(
+    run_cli, rewrite_env: SimpleNamespace, fake_chat_client, sample_fake_handler
+) -> None:
+    """``--batch`` 跑出来的产物 meta 仍记分批（planning_mode: batch；没有 diff / 摘要那两个键）。"""
+    client = fake_chat_client(handler=sample_fake_handler)
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+
+    assert code == EXIT_OK, output
+    assert len(client.calls) == 1, "6 段合成一批 ⇒ 一次请求（分批发请求才是老行为）"
+    assert "调度：逐段对话" not in output and "上下文 diff" not in output, output
+    meta = json.loads((rewrite_env.target / "decisions.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["planning_mode"] == "batch"
+    assert meta["concurrency"] == 4, "分批的并发口径照旧（meta 里记 4）"
+    assert "conversation_diff" not in meta and "conversation_digest" not in meta
+
+

@@ -27,10 +27,12 @@
 - ``tools``    模型工具层：六个具名工具的注册表、JSON Schema 与执行
 - ``prompts``  提示词与版本号（回归基线：产物里记录 prompt_version）
 - ``analyze``  概念清单抽取 + 契约校验（M2）；``format_illustration_block`` 供 ``rewrite`` 提示词用
-- ``rewrite``  逐段决策 + 改写（M3：默认先串行预热第 1 批再并发其余批次；``per_paragraph`` 时
-  一段一请求，``conversation`` 时同一上下文累积；校验不过带反馈重试；四个动作都已实现；
+- ``rewrite``  逐段决策 + 改写（M3：库层缺省先串行预热第 1 批再并发其余批次——CLI 自 2026-11-06 起
+  不带跑法开关时改走「逐段对话 + diff 回填」，要分批得显式 ``--batch`，见 ``cli._normalize_run_mode``；
+  ``per_paragraph`` 时一段一请求，``conversation`` 时同一上下文累积；校验不过带反馈重试；四个动作都已实现；
   两遍式 ``plan_first``（``plan-v2``：第一遍只打动作标、第二遍照计划改写；两遍共享同一段前缀）与逐段对话的
-  上下文瘦身 ``conversation_digest``（摘要回填替代整段 JSON）也在这里）；
+  上下文瘦身 ``conversation_digest``（摘要回填替代整段 JSON）与 diff 回填 ``conversation_diff``
+  （只回填原文→改写的差异；两者互斥）也在这里）；
   局部重跑（``--only`` / ``--retry-failed`` / ``--from-signals``）与逐段合并器 ``merge_artifacts``、
   在线压缩 ``acompress_paragraph``（``POST /api/compress``，与 ``ar check`` 同一套事实锚口径 + 申报通道）都在这里；
   ``why.profile`` 的语义与兜底也在这里：模型给的引用逐条保留，漏键 / 给错形状 / 该给引用却给空数组

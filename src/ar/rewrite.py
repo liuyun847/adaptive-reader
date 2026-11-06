@@ -114,12 +114,20 @@
     ``confidence`` 这些外壳一个字符都不进上下文。**原始 JSON 仍用于本轮校验解析**（摘要只是
     「给模型看的上下文」，不参与判定）。开关缺省关，关时 transcript 与现状**逐字一致**；
     开了才在 ``meta`` 追加 ``conversation_digest: true``（**只在开时为 true**）。
+16. **逐段对话的 diff 回填**（``--conversation-diff``，opt-in，与上一条**互斥**）：原文全文本来就在
+    固定前缀（``{full_text_block}``）里，所以上一轮只回填「改了什么」——每段一块，首行
+    ``p005 expand（+412/−0 字）``（新增 / 删掉多少字），下面按 ``＋``（改写里新增）/ ``－``（原文里
+    删掉）列出**字符级** diff 片段（单片段截到 160 字、单段正文合计 600 字上限，超出的只留一行
+    ``…（还有 N 个片段未列出）``）。``keep`` / 正文未改的 ``illustrate`` 只写一行说明，不占上下文。
+    解析与校验仍用模型原文（diff 只是「给模型看的上下文」）。关着时 transcript 与产物**逐字节不变**；
+    开了才在 ``meta`` 追加 ``conversation_diff: true``（**只在开时为 true**）。
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import difflib
 import re
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
@@ -220,6 +228,14 @@ CONVERSATION_START_NOTE = (
     "**每一段的动作都要独立判断**：前面的决定只作参考，不要因为上一段选了保持就跟着保持；"
     "这一段如果确实该展开 / 压缩 / 配图，就照规则改。"
 )
+#: 逐段对话的 diff 回填（``--conversation-diff``）：单个 diff 片段截到多少字、
+#: 单段 diff 正文合计不超过多少字（超出的片段不列，只留一行计数——见 :func:`_diff_turn`）
+DIFF_FRAGMENT_LIMIT = 160
+DIFF_BODY_LIMIT = 600
+#: diff 片段的行首标记：``＋`` 原文没有 / ``－`` 原文有（全角，与中文正文对得齐）
+DIFF_ADDED_MARK = "＋"
+DIFF_REMOVED_MARK = "－"
+
 #: 改写正文允许的句末标点（截断判据；``_finalize_items`` 与逐段校验共用一份）
 SENTENCE_ENDINGS = ("。", "！", "？", "”", "」", "）", "〕", "》", "…")
 
@@ -440,6 +456,8 @@ class RewriteOutcome:
     plan_not_applied: list[str] = field(default_factory=list)
     #: 逐段对话是否用了「上下文瘦身」（``--conversation-digest``）：**只在开时为 true**
     conversation_digest: bool = False
+    #: 逐段对话是否用了「diff 回填」（``--conversation-diff``）：**只在开时为 true**
+    conversation_diff: bool = False
 
     def action_counts(self) -> dict[str, int]:
         counts = {action: 0 for action in ACTIONS}
@@ -461,8 +479,9 @@ def _apply_plan_fields(
     missing: list[str],
     extra: dict[str, Any],
     conversation_digest: bool,
+    conversation_diff: bool = False,
 ) -> None:
-    """把两遍式 / 对话瘦身的**可见字段**挂到 outcome 上（CLI 据此打第一遍那一行摘要）。
+    """把两遍式 / 对话回填（摘要、diff）的**可见字段**挂到 outcome 上（CLI 据此打第一遍那一行摘要）。
 
     只在开关真的打开时挂：默认路径的 outcome 与改动前**一个字段都不多**（``plan_first=False``、
     其余默认空）。产物里的同名键由 ``meta`` 的拼装负责（见 ``run_rewrite` / ``merge_artifacts``）。
@@ -480,6 +499,8 @@ def _apply_plan_fields(
         outcome.plan_prompt_version = str(extra.get("plan_prompt_version") or PLAN_PROMPT_VERSION)
     if conversation_digest:
         outcome.conversation_digest = True
+    if conversation_diff:
+        outcome.conversation_diff = True
 
 
 @dataclass
@@ -1751,6 +1772,126 @@ def _digest_turn(item: dict[str, Any] | None, *, pid: str = "") -> str:
     return f"{paragraph} {action or 'keep'}"
 
 
+def _diff_fragments(original: str, rewrite: str) -> tuple[int, int, list[tuple[str, str]]]:
+    """原文 → 改写做**字符级** diff，返回 ``新增字数, 删掉字数, [(行首标记, 片段), …]``。
+
+    参数：
+        original: 规范化后的原文（两侧都先过 :func:`_clean_rewrite`，见 :func:`_diff_turn`）。
+        rewrite: 规范化后的改写正文。
+
+    返回：
+        三个值：``＋`` 片段合计多少字、``－`` 片段合计多少字、片段列表（按原文顺序）。
+        同一处替换先 ``－``（删掉的原文）后 ``＋``（换上的新文）。两侧相同时是 ``(0, 0, [])``。
+
+    边界：
+        - 按**字符**比，不做行级 diff：中文一段一行，行级 diff 只会给出「整段换掉」，
+          看不出到底改了什么；
+        - ``autojunk=False``：默认的「自动垃圾」启发式会把长文里高频出现的汉字当噪声跳过，
+          中文素材上分段会莫名其妙地变粗；
+        - ``replace`` 片段按「删原文那一段 + 增新文那一段」两条列（``SequenceMatcher`` 在字符级
+          会把「改了几个字」整块判成 ``replace``）：只认 ``insert`` / ``delete`` 会让纯替换的
+          改写**一个字都看不见**；
+        - 计数按**完整片段**算（截断只影响展示，不影响 ``+N/−M 字``）。
+    """
+    matcher = difflib.SequenceMatcher(None, original, rewrite, autojunk=False)
+    added = 0
+    removed = 0
+    fragments: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        # replace = 这一处「删掉原文 + 换上改写」：拆成两条，否则纯替换的改写看不见
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+            fragments.append((DIFF_REMOVED_MARK, original[i1:i2]))
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+            fragments.append((DIFF_ADDED_MARK, rewrite[j1:j2]))
+    return added, removed, fragments
+
+
+def _truncate_diff_fragment(text: str) -> str:
+    """把一个 diff 片段截到 :data:`DIFF_FRAGMENT_LIMIT` 字（超了留前 N 字并以 ``…`` 收尾）。
+
+    参数：
+        text: 原文或改写里的一段连续字（非空）。
+
+    返回：
+        至多 ``DIFF_FRAGMENT_LIMIT + 1`` 字（多出来的是那个 ``…``）。
+
+    边界：
+        截断**只为展示**：``+N/−M 字`` 的计数始终按完整片段算，不因截断变小。
+    """
+    if len(text) <= DIFF_FRAGMENT_LIMIT:
+        return text
+    return text[:DIFF_FRAGMENT_LIMIT] + "…"
+
+
+def _diff_turn(paragraph: dict[str, Any], item: dict[str, Any] | None, *, pid: str = "") -> str:
+    """一轮决策 → 逐段对话里的**原文 → 改写 diff**（``--conversation-diff``）。
+
+    与 :func:`_digest_turn`（回填改写后的正文）平行：这个模式只回填「改了什么」——原文全文本来
+    就在固定前缀（``{full_text_block}``）里，模型不必再看一遍改写后的全文。形状（每段一块）::
+
+        p005 expand（+412/−0 字）
+        ＋ 原文没有、改写里新增的片段
+        － 原文有、改写里删掉的片段
+
+    参数：
+        paragraph: 源段落（``{"id","text",…}``），``text`` 是 diff 的「原文」那一侧。
+        item: 本轮模型给的**原始条目**（``{"paragraph","action","rewrite",…}``）；
+            不是 dict（没解析出决策）时按兜底话术写一句可读说明。
+        pid: 段 id 兜底——条目里没写 ``paragraph`` 时用它。
+
+    返回：
+        多行字符串（块内以 ``\n`` 分隔，**不产生空行**）；解析失败时是**一句**说明而不是空串。
+
+    边界：
+        - ``keep`` ⇒ 只有一行 ``pXXX keep``（保持原文，没有 diff 可看）；
+        - ``illustrate`` 且正文未改 ⇒ ``pXXX illustrate（正文未改，仅配图）``；
+        - ``expand`` / ``compress`` 但改写正文与原文相同（含 ``rewrite`` 缺省）⇒
+          ``pXXX <action>（正文未改）``；
+        - 越界动作 / 没给动作 ⇒ 照 :func:`_digest_turn` 兜底：``pXXX <action>``，不猜它改了什么；
+        - 单个片段截到 :data:`DIFF_FRAGMENT_LIMIT` 字；单段 diff 正文合计不超过
+          :data:`DIFF_BODY_LIMIT` 字，超出的片段不列、只留一行 ``…（还有 N 个片段未列出）``；
+          **至少列 1 个片段**（不会只剩一句「还有 N 个」而看不见任何改动）；
+        - 「原文」与「改写」两侧都先过 :func:`_clean_rewrite`（换行统一、行首缩进剥掉、
+          段内空行并成单换行）：否则纯空白差异会在 diff 里变成一堆看不懂的增删片段。
+    """
+    if not isinstance(item, dict):
+        if pid:
+            return f"{pid} 没有给出这一段的决策（按保持原文处理，继续下一段）"
+        return "（这一段没有给出决策）"
+    label = str(item.get("paragraph") or pid or "")
+    action = str(item.get("action") or "")
+    if action == "keep":
+        # 保持原文：这一段没有任何改动可看，写成一行就够
+        return f"{label} keep"
+    if action not in ACTIONS:
+        # 越界动作（例如 frobnicate）：只写「段 id + 动作」，不去猜它到底改了什么
+        return f"{label} {action or 'keep'}"
+    original = _clean_rewrite(paragraph.get("text"))
+    rewritten = _clean_rewrite(item.get("rewrite"))
+    if not rewritten or rewritten == original:
+        # 正文没动：配图段说清「仅配图」，文本动作说清「正文未改」——都不必列 diff
+        if action == "illustrate":
+            return f"{label} illustrate（正文未改，仅配图）"
+        return f"{label} {action}（正文未改）"
+    added, removed, fragments = _diff_fragments(original, rewritten)
+    lines = [f"{label} {action}（+{added}/−{removed} 字）"]
+    shown: list[str] = []
+    dropped = 0
+    for mark, text in fragments:
+        piece = f"{mark} {_truncate_diff_fragment(text)}"
+        # 预算按「已列出的正文」算（不含首行标题）：加上这一行就超 600 字 ⇒ 后面的整批不列
+        if shown and len("\n".join([*shown, piece])) > DIFF_BODY_LIMIT:
+            dropped = len(fragments) - len(shown)
+            break
+        shown.append(piece)
+    lines.extend(shown)
+    if dropped:
+        lines.append(f"…（还有 {dropped} 个片段未列出）")
+    return "\n".join(lines)
+
+
 def _conversation_turn_text(index: int, paragraphs: list[dict[str, Any]]) -> str:
     """逐段对话里「下一段」的 user 消息（短，只带当前段与输出约束）。"""
     paragraph = paragraphs[index]
@@ -1771,6 +1912,7 @@ def _plan_conversation(
     policy: str,
     validation_retries: int,
     digest: bool = False,
+    diff: bool = False,
 ) -> list[BatchPlan]:
     """逐段对话（2026-10-18）：**同一条对话**里累积原文与已改内容，每轮只处理当前段。
 
@@ -1783,7 +1925,9 @@ def _plan_conversation(
     新增部分才按全价计。串行是硬约束（对话本身有顺序），由调用方保证。
 
     ``digest=True``（``--conversation-digest``）只改「上一轮的 assistant 消息塞什么」：
-    不再塞整段 JSON，改塞 :func:`_digest_turn` 的紧凑摘要。缺省（关）时 transcript 与现状逐字一致。
+    不再塞整段 JSON，改塞 :func:`_digest_turn` 的紧凑摘要；``diff=True``（``--conversation-diff``）
+    同样只改这一处，塞的是 :func:`_diff_turn` 的「原文→改写 diff」（两者互斥，由调用方校验）。
+    缺省（都关）时 transcript 与现状逐字一致。
     """
     from .analyze import extract_json_object  # noqa: PLC0415 - 与 _plan_one_batch 的解析口径同源
 
@@ -1870,14 +2014,16 @@ def _plan_conversation(
             )
             plan.degraded.extend(issues)
             raw_item = kept[0] if kept else None
-            # 塞回上下文的是「模型原文」（现状，逐字不变）还是「紧凑摘要」（--conversation-digest）：
-            # 解析仍用原文（上面那次 _parse_batch），摘要只影响模型下一轮看到什么。
-            transcript.append(
-                {
-                    "role": "assistant",
-                    "content": _digest_turn(raw_item, pid=pid) if digest else raw_text,
-                }
-            )
+            # 塞回上下文的是「模型原文」（现状，逐字不变）、「紧凑摘要」（--conversation-digest）
+            # 还是「原文→改写 diff」（--conversation-diff）：解析仍用原文（上面那次 _parse_batch），
+            # 后两者只影响模型下一轮看到什么，不参与本轮判定。
+            if diff:
+                turn_text = _diff_turn(paragraph, raw_item, pid=pid)
+            elif digest:
+                turn_text = _digest_turn(raw_item, pid=pid)
+            else:
+                turn_text = raw_text
+            transcript.append({"role": "assistant", "content": turn_text})
             problems = _paragraph_problems(paragraph, raw_item, policy=policy)
             if not problems:
                 plan.items = [_finalize_items(paragraph, raw_item, degraded=plan.degraded)]
@@ -1978,6 +2124,7 @@ def planDecisions(
     conversation: bool = False,
     plan_block: str = "",
     conversation_digest: bool = False,
+    conversation_diff: bool = False,
 ) -> tuple[list[Decision], list[str], dict[str, Any]]:
     """逐段决策：``(decisions, degraded, meta)``。
 
@@ -2007,6 +2154,9 @@ def planDecisions(
     ``conversation_digest=True``（只与 ``conversation`` 同用）把「上一轮的 assistant 消息」从整段 JSON
     换成一行紧凑摘要（见 :func:`_digest_turn`）；关着时 transcript 与现状**逐字一致**，
     开了才在 ``meta`` 追加 ``conversation_digest: true``。
+    ``conversation_diff=True``（同样只与 ``conversation`` 同用、且与 ``conversation_digest`` **互斥**）
+    改成回填「原文→改写 diff」（见 :func:`_diff_turn`）：原文全文本来就在固定前缀里，模型只要看见
+    「改了什么」就够。关着时 transcript 与现状逐字一致，开了才在 ``meta`` 追加 ``conversation_diff: true``。
 
     ``plan_block``（``plan-v2``，两遍式的第一遍计划）进**三条路径共用的固定上下文**：
     三条路径的提示词里它都排在全文块之后、本次段号之前，空串时零字符插入
@@ -2057,6 +2207,14 @@ def planDecisions(
     if conversation_digest and not conversation:
         # 摘要只改「逐段对话里塞回上下文的东西」：没有对话就没有 transcript 可瘦身（不静默忽略）
         raise InputError("对话上下文瘦身（conversation_digest）只能与逐段对话（conversation）一起用")
+    if conversation_diff and not conversation:
+        # diff 回填同理：只有「同一上下文里逐段推进」才有上一轮可回填
+        raise InputError("对话 diff 回填（conversation_diff）只能与逐段对话（conversation）一起用")
+    if conversation_diff and conversation_digest:
+        # 两者都是「上一轮的 assistant 消息塞什么」的口径，同时给就没有可信的语义（不静默取其一）
+        raise InputError(
+            "对话 diff 回填（conversation_diff）与对话上下文瘦身（conversation_digest）两者只能选一个"
+        )
     if conversation:
         # 逐段对话：同一条 messages 里累积原文与已改内容，必须串行；整个循环放工作线程
         # （llm.call 是 asyncio.run，不能在已有事件循环的线程里就地调用）
@@ -2072,6 +2230,7 @@ def planDecisions(
                 policy=policy_name,
                 validation_retries=max(0, int(validation_retries)),
                 digest=bool(conversation_digest),
+                diff=bool(conversation_diff),
             ).result()
     elif per_paragraph:
         # 逐段循环：批次下标展开成「一段一批」，并发度由调用方定（1 = 串行）
@@ -2166,6 +2325,8 @@ def planDecisions(
         # 逐段对话的上下文瘦身（--conversation-digest）：**只在开时为 true**——关着时这个键不出现，
         # 默认路径的产物一个键都不多（有测试钉住）
         **({"conversation_digest": True} if conversation_digest and conversation else {}),
+        # 逐段对话的 diff 回填（--conversation-diff）：同样**只在开时为 true**，关着时键不出现
+        **({"conversation_diff": True} if conversation_diff and conversation else {}),
         # 批数 / 请求数按**实际发出的计划**数（逐段模式 = 段数；分批模式与 ranges 相同）
         "request_count": len(plans),
         "batch_count": len(plans),
@@ -2797,6 +2958,9 @@ def merge_artifacts(
     # 对话瘦身：**只在开时为 true**（关着时这个键不出现——默认路径的产物一个键都不多）
     if bool(run_meta.get("conversation_digest") or old_meta.get("conversation_digest")):
         mode_fields["conversation_digest"] = True
+    # 对话 diff 回填：同样**只在开时为 true**（合并器按「键在不在」判断这一篇用了哪种回填）
+    if bool(run_meta.get("conversation_diff") or old_meta.get("conversation_diff")):
+        mode_fields["conversation_diff"] = True
     accounting: dict[str, Any] = {
         "request_count": int(run_meta.get("request_count") or 0),
         "usage": usage,
@@ -3204,6 +3368,7 @@ def run_rewrite(
     conversation: bool = False,
     plan_first: bool = False,
     conversation_digest: bool = False,
+    conversation_diff: bool = False,
 ) -> RewriteOutcome:
     """``ar rewrite`` 的实现：决策 → 改写 → 写三份产物，并把降级全部记下来。
 
@@ -3220,8 +3385,11 @@ def run_rewrite(
     按同一份计划执行）；旧计划里没有这一段的条目 / 口径对不上 ⇒ 目标段进 ``meta.plan_not_applied``
     并在命令行点名——不许静默降级成单遍改写。
     ``conversation_digest=True``（``--conversation-digest``，只与 ``conversation`` 同用）把逐段对话里
-    塞回上下文的「上一轮整段 JSON」换成一行紧凑摘要。
-    两个开关**互不冲突**（可以同时开），也都可以与分批 / 逐段 / 逐段对话任意组合；
+    塞回上下文的「上一轮整段 JSON」换成一行紧凑摘要；
+    ``conversation_diff=True``（``--conversation-diff``，同样只与 ``conversation`` 同用）换成
+    「原文→改写 diff」（原文全文本来就在固定前缀里，只要能看见「改了什么」就够）。
+    ``plan_first`` 与这两个**互不冲突**（可以同时开）；但 ``conversation_digest`` 与
+    ``conversation_diff`` **互斥**（都是「上一轮的 assistant 消息塞什么」的口径）。
     都关着时这一次调用的请求数、提示词与产物键集与改动前**逐字相同**。
     """
     if mode not in MODES:
@@ -3235,6 +3403,18 @@ def run_rewrite(
         raise InputError(
             "对话上下文瘦身（conversation_digest）必须与逐段对话同用（per_paragraph=True 且 "
             "conversation=True）：没有逐段对话就没有 transcript 可瘦身；本次一个请求都没发"
+        )
+    if conversation_diff and not (per_paragraph and conversation):
+        raise InputError(
+            "对话 diff 回填（conversation_diff）必须与逐段对话同用（per_paragraph=True 且 "
+            "conversation=True）：没有逐段对话就没有 transcript 可回填；本次一个请求都没发"
+        )
+    if conversation_diff and conversation_digest:
+        # 互斥：两者都决定「上一轮的 assistant 消息塞什么」，同时给就没有可信语义
+        # （CLI 那边给的是退出码 2 + 「两者只能选一个」；库层同样在**发请求之前**拦住）
+        raise InputError(
+            "conversation_diff 与 conversation_digest 两者只能选一个："
+            "一个回填 diff、一个回填摘要，同时给说不清上一轮到底塞什么；本次一个请求都没发"
         )
 
     from .profile import load_profile, resolve_fact_anchor_policy
@@ -3427,6 +3607,7 @@ def run_rewrite(
         conversation=conversation,
         plan_block=plan_block,
         conversation_digest=conversation_digest,
+        conversation_diff=conversation_diff,
     )
     degraded.extend(plan_degraded)
 
@@ -3544,6 +3725,7 @@ def run_rewrite(
             missing=plan_missing,
             extra=plan_extra,
             conversation_digest=conversation_digest,
+            conversation_diff=conversation_diff,
         )
         # 计划复用的账：**不带 --plan-first 的那次重跑也要看得见**（此时 plan_first 仍是 False）
         outcome.plan_reused = plan_reused
@@ -3615,6 +3797,7 @@ def run_rewrite(
         missing=plan_missing,
         extra=plan_extra,
         conversation_digest=conversation_digest,
+        conversation_diff=conversation_diff,
     )
     outcome.plan_reused = plan_reused
     outcome.plan_not_applied = list(plan_not_applied)
@@ -3653,8 +3836,9 @@ def run_rewrite(
             "degraded": list(degraded),
             "attempts": attempts,
             "retry_account": retry_account_summary,
-            # 逐段对话的上下文瘦身：**只在开时为 true**（默认路径一个键都不多）
+            # 逐段对话的上下文瘦身 / diff 回填：**只在开时为 true**（默认路径一个键都不多）
             **({"conversation_digest": True} if plan_meta.get("conversation_digest") else {}),
+            **({"conversation_diff": True} if plan_meta.get("conversation_diff") else {}),
             # 两遍式（plan-v2）：只在开了 --plan-first 时有这几格（默认路径一个键都不多）
             **plan_meta_block,
         },
@@ -3692,8 +3876,9 @@ def run_rewrite(
             "degraded": list(degraded),
             "attempts": attempts,
             "retry_account": retry_account_summary,
-            # 与 decisions.json 的 meta 对齐：对话瘦身 + 两遍式那几格（默认路径一个键都不多）
+            # 与 decisions.json 的 meta 对齐：对话瘦身 / diff 回填 + 两遍式那几格（默认路径一个键都不多）
             **({"conversation_digest": True} if plan_meta.get("conversation_digest") else {}),
+            **({"conversation_diff": True} if plan_meta.get("conversation_diff") else {}),
             **plan_meta_block,
         },
     }

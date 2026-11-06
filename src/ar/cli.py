@@ -4,8 +4,13 @@
 uv run ar ingest  <文件路径> --id <source_id>
 uv run ar analyze <source_id> [--check-only]
 uv run ar rewrite <source_id> --reader local-default [--mode free]
+                  # 默认跑法（2026-11-06 起）= 逐段对话 + diff 回填，
+                  #   等价于 --per-paragraph --conversation --conversation-diff：
+                  #   原文全文在固定前缀里，上一轮只回填「原文→改写」的字符级 diff（强制串行）
+                  [--batch [--max-chars-per-batch 1100]]                # 显式回到旧的分批模式
+                  [--per-paragraph [--conversation [--conversation-digest | --conversation-diff]]]
+                                                                        # 显式指定跑法（不叠加默认值；与 --batch 互斥）
                   [--only p012,p014 | --retry-failed | --from-signals]   # 局部重跑（三者互斥）
-                  [--per-paragraph [--conversation [--conversation-digest]]]   # 逐段 / 逐段对话（+上下文瘦身）
                   [--plan-first]                                        # 两遍式：先打动作标、再改写
 uv run ar check   <source_id> [--reader local-default]     # 锚点稳定性 + 事实锚（数字/引文/书名+段缺失）
                                                             # 口径由读者画像偏好 pref_fact_anchor 决定
@@ -41,6 +46,7 @@ import argparse
 import asyncio
 import json
 import sys
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -245,6 +251,25 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
         # 严格档接口预留：未实现就明确报错，绝不静默按 free 跑（用户 2026-10-05 拍板）
         raise NotImplementedYet(STRICT_NOT_IMPLEMENTED)
 
+    # 跑法（2026-11-06 起默认 = 逐段对话 + diff 回填，见 ``_normalize_run_mode``）：--batch 是
+    # 「显式回到分批」的唯一入口，与另外四个跑法开关互斥 —— 同时给就没有可信的跑法，
+    # 不许静默取其一（与重跑参数同一口径：退出码 2 + 点名互斥项的中文文案）。
+    other_mode_flags = [
+        name
+        for name, given in (
+            ("--per-paragraph", args.per_paragraph),
+            ("--conversation", args.conversation),
+            ("--conversation-digest", args.conversation_digest),
+            ("--conversation-diff", args.conversation_diff),
+        )
+        if given
+    ]
+    if args.batch and other_mode_flags:
+        raise InputError(
+            "--batch 与 --per-paragraph / --conversation / --conversation-digest / --conversation-diff "
+            f"互斥，一次只能给一种跑法（收到了 --batch 与 {'、'.join(other_mode_flags)}）"
+        )
+
     # 局部重跑（§6.1）：三个参数互斥；目标段解析**早于**模型门禁 —— 目标为空时不该因为
     # 「模型没配」而报 5（那次运行本来什么都不用做，也不写盘）。
     rerun_flags = [
@@ -293,6 +318,14 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
     if args.conversation_digest and not args.conversation:
         # 摘要只改「逐段对话里塞回上下文的东西」：没有对话就没有 transcript 可瘦身（不静默忽略）
         raise InputError("--conversation-digest 必须与 --per-paragraph --conversation 一起用（同一上下文里逐段推进）")
+    if args.conversation_diff and not args.conversation:
+        # diff 回填同理：只有「同一上下文里逐段推进」才有上一轮可回填（不静默忽略这个开关）
+        raise InputError("--conversation-diff 必须与 --per-paragraph --conversation 一起用（同一上下文里逐段推进）")
+    if args.conversation_diff and args.conversation_digest:
+        # 两者都是「上一轮的 assistant 消息塞什么」：一个回填 diff、一个回填摘要，同时给就没有可信语义
+        raise InputError(
+            "--conversation-diff 与 --conversation-digest 两者只能选一个（都是「上一轮回填什么」的口径）"
+        )
     # 对话本身有顺序：显式给了 !=1 的并发才提醒，缺省不算「用户要求并发」
     if args.conversation and args.concurrency not in (None, 1):
         _warn("--conversation 是串行的；--concurrency 已按 1 处理")
@@ -314,12 +347,15 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
         mode=mode,
         max_chars_per_batch=args.max_chars_per_batch,
         targets=targets,
+        # 跑法三选一（由 ``_normalize_run_mode`` 归一）：分批 = 三个都 False（--batch 走这条）；
+        # 逐段 = per_paragraph；逐段对话 = per_paragraph + conversation（+ digest / diff 二选一）
         per_paragraph=args.per_paragraph,
         concurrency=args.concurrency,
         validation_retries=args.validation_retries,
         conversation=args.conversation,
         plan_first=args.plan_first,
         conversation_digest=args.conversation_digest,
+        conversation_diff=args.conversation_diff,
     )
 
     counts = outcome.action_counts()
@@ -380,6 +416,11 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
         _say(
             "  上下文瘦身：上一轮只回填一行摘要（p001 keep / p002 expand：正文）；"
             "why / confidence 等外壳不进上下文（原始 JSON 仍用于本轮校验）"
+        )
+    if outcome.conversation_diff:
+        _say(
+            "  上下文 diff：上一轮只回填「原文→改写」的差异（首行 p001 expand（+N/−M 字），"
+            "下面 ＋ 新增 / － 删掉的片段）；原文全文本来就在固定前缀里（原始 JSON 仍用于本轮校验）"
         )
     _say(f"  产物：{outcome.decisions_path}")
     _say(f"       {outcome.rewritten_path}")
@@ -891,9 +932,53 @@ def _add_common_options(parser: argparse.ArgumentParser, *, in_subcommand: bool)
     )
 
 
+# ------------------------------------------------------------------ 跑法（默认） --
+#: ``rewrite`` 的五个「跑法开关」（字段名）。**一个都没给**时按 :data:`DEFAULT_RUN_MODE` 跑；
+#: 给了任何一个就完全按用户给的组合跑（不叠加默认值）。组合校验在 ``_cmd_rewrite`` 里做，
+#: 不用 argparse 的互斥组：那边只会报英文 usage，这里要的是点名互斥项的中文文案 + 退出码 2。
+RUN_MODE_FIELDS = ("batch", "per_paragraph", "conversation", "conversation_digest", "conversation_diff")
+
+#: 2026-11-06 起 CLI 的默认跑法（用户拍板）：逐段对话 + diff 回填。
+#: 上下文里既有原文全文、也有前文改动过的内容，且以 diff 形式回填最省 token。
+DEFAULT_RUN_MODE = {"per_paragraph": True, "conversation": True, "conversation_diff": True}
+
+
+def _normalize_run_mode(args: argparse.Namespace) -> argparse.Namespace:
+    """把「跑法开关一个都没给」归一成默认的 diff 对话；给了就原样保留（只补齐缺省的布尔值）。
+
+    ``store_true`` 分不清「用户没给」与「给了 False」，所以这五个开关的缺省值都是
+    ``argparse.SUPPRESS``（不写进 namespace）：**属性存在 = 用户显式给了**。
+    五个都不存在 = 「什么都不传」，只有这一种情况套默认跑法。
+
+    参数：``args`` —— 解析结果（不是 ``rewrite`` 子命令时原样返回）。
+    返回：同一个 namespace（``rewrite`` 的五个跑法字段都补成布尔值）。
+    """
+    if getattr(args, "command", None) != "rewrite":
+        return args
+    explicit = [name for name in RUN_MODE_FIELDS if hasattr(args, name)]
+    chosen = {} if explicit else dict(DEFAULT_RUN_MODE)
+    for name in RUN_MODE_FIELDS:
+        setattr(args, name, bool(chosen.get(name, getattr(args, name, False))))
+    return args
+
+
+class _RunModeParser(argparse.ArgumentParser):
+    """解析完立刻做一次跑法归一（见 :func:`_normalize_run_mode`）。
+
+    归一放在解析层而不是 ``_cmd_rewrite``：``build_parser().parse_args([...])`` 本身就能看出
+    「不带跑法开关 = 逐段对话 + diff 回填」，用例可以直接钉 namespace，不必真跑一遍流程。
+    """
+
+    def parse_args(
+        self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None
+    ) -> argparse.Namespace:
+        """解析命令行 → 归一后的 namespace（形参与 ``argparse.ArgumentParser.parse_args`` 相同）。"""
+        return _normalize_run_mode(super().parse_args(args, namespace))
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构造 CLI。全局选项既可写在子命令前，也可写在子命令后。"""
-    parser = argparse.ArgumentParser(
+    parser = _RunModeParser(
         prog="ar",
         description="阅读文本自适应重写工具 · 后端命令行",
     )
@@ -927,6 +1012,17 @@ def build_parser() -> argparse.ArgumentParser:
         "逐段决策 + 改写（expand / compress / keep / illustrate）→ decisions.json + rewritten.md + changes.json"
         "；--only / --retry-failed / --from-signals 只重跑指定段（三者互斥）",
     )
+    # 默认跑法写在子命令的 description 里：`ar rewrite --help` 头几行就要看得见（2026-11-06 起）。
+    # 用 RawDescriptionHelpFormatter 保住这里的换行（默认的 HelpFormatter 会把整段重新折行，
+    # 三行说明会糊成一大段）；各选项的 help 仍按默认规则折行。
+    p_rewrite.formatter_class = argparse.RawDescriptionHelpFormatter
+    p_rewrite.description = (
+        "默认跑法（2026-11-06 起）：逐段对话 + diff 回填，等价于 "
+        "--per-paragraph --conversation --conversation-diff\n"
+        "  （原文全文在固定前缀里，上一轮只回填「原文→改写」的字符级 diff；同一上下文、强制串行）\n"
+        "  回到旧的分批模式：显式给 --batch（粒度由 --max-chars-per-batch 控制）\n"
+        "  给了任何跑法开关就完全按给的组合跑、不叠加默认值；--batch 与另外四个开关互斥"
+    )
     p_rewrite.add_argument("source_id")
     p_rewrite.add_argument("--reader", default=DEFAULT_READER, help=f"读者 id（默认 {DEFAULT_READER}）")
     p_rewrite.add_argument(
@@ -939,17 +1035,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-chars-per-batch",
         type=int,
         default=DEFAULT_MAX_CHARS_PER_BATCH,
-        help=f"合并请求的粒度：每批最多多少字符的原文（默认 {DEFAULT_MAX_CHARS_PER_BATCH}，越小请求越多、越贵）",
+        help=f"合并请求的粒度：每批最多多少字符的原文（默认 {DEFAULT_MAX_CHARS_PER_BATCH}，越小请求越多、越贵）；"
+        "只在 --batch 下生效（默认的逐段对话不用它）",
+    )
+    # 跑法（2026-11-06 起默认 = 逐段对话 + diff 回填）：五个开关的缺省值都是 SUPPRESS，
+    # ``_normalize_run_mode`` 靠「属性在不在」区分「用户没给」与「显式给了」——别改回 store_true 的 False。
+    p_rewrite.add_argument(
+        "--batch",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="显式回到旧的分批模式：一次请求吃多段（粒度由 --max-chars-per-batch 控制）；"
+        "与 --per-paragraph / --conversation / --conversation-digest / --conversation-diff 互斥",
     )
     # 逐段循环（rewrite-v7）：一段一请求 + 校验回灌重试；--concurrency 1 = 串行
     p_rewrite.add_argument(
         "--per-paragraph",
         action="store_true",
-        help="逐段循环：一段一请求（全文仍在固定上下文里），校验不过时把具体差异回灌重试",
+        default=argparse.SUPPRESS,
+        help="显式指定逐段循环：一段一请求（全文仍在固定上下文里），校验不过时把具体差异回灌重试"
+        "（不带任何跑法开关时默认走的是「逐段对话 + diff 回填」，见本子命令开头的说明）",
     )
     p_rewrite.add_argument(
         "--conversation",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="逐段对话：同一上下文里累积原文与已改内容（必须与 --per-paragraph 一起用，强制串行）",
     )
     # 两遍式（plan-v2）：第一遍只打动作标、不写正文；第二遍把计划当固定上下文
@@ -958,7 +1067,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="plan_first",
         action="store_true",
         help="两遍式：先一次调用给全篇每段打动作标（展开 / 压缩 / 保持 / 配图，不写正文），"
-        "再按原模式（分批 / 逐段）照这份计划改写；与 --only / --retry-failed / --from-signals 同用时，"
+        "再按原模式（默认的 diff 对话 / --batch 的分批 / 显式逐段）照这份计划改写；"
+        "与 --only / --retry-failed / --from-signals 同用时，"
         "旧产物里已有计划才复用（读者 / 背景指纹 / 事实锚口径都对得上，0 次打标请求），"
         "否则重新全篇打标（多一次请求）",
     )
@@ -967,8 +1077,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--conversation-digest",
         dest="conversation_digest",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="逐段对话的上下文瘦身：把上一轮的整段 JSON 换成一行摘要（形如 p001 keep / p002 expand：正文）；"
         "必须与 --per-paragraph --conversation 一起用",
+    )
+    # 逐段对话的 diff 回填：同样只改「上一轮塞回 transcript 的东西」，与 --conversation-digest 互斥
+    p_rewrite.add_argument(
+        "--conversation-diff",
+        dest="conversation_diff",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="逐段对话的 diff 回填：上一轮只回填「原文→改写」的差异"
+        "（首行 p005 expand（+412/−0 字），下面 ＋ 新增 / － 删掉的片段）；"
+        "必须与 --per-paragraph --conversation 一起用，且与 --conversation-digest 互斥"
+        "（不带任何跑法开关时这就是默认值）",
     )
     p_rewrite.add_argument(
         "--concurrency",

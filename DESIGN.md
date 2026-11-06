@@ -329,6 +329,15 @@ overrides:                  # 用户手动推翻，优先级最高，行为信�
 - **逐段对话的上下文瘦身（`--conversation-digest`，2026-10-19）**：塞回 transcript 的是一行摘要
   （`p001 keep` / `p002 expand：<改写后正文>`），`why` / `confidence` 外壳不进上下文；
   开了才在 `meta` 追加 `conversation_digest: true`（关着时 transcript 与产物键集逐字不变）；
+- **逐段对话的 diff 回填（`--conversation-diff`，与上一条互斥）**：塞回 transcript 的是「原文→改写」
+  的**字符级**差异——首行 `p005 expand（+412/−0 字）`，下面按 `＋`（新增）/ `－`（删掉）列片段
+  （单片段截到 160 字、单段正文合计 600 字上限，超出的只留一行 `…（还有 N 个片段未列出）`）；
+  原文全文本来就在固定前缀（`{full_text_block}`）里，所以只要能看见「改了什么」就够；
+  开了才在 `meta` 追加 `conversation_diff: true`（关着时 transcript 与产物键集逐字不变）。
+  **2026-11-06 起这就是 CLI 的默认跑法**：`ar rewrite <id>` 不带任何跑法开关即
+  `--per-paragraph --conversation --conversation-diff`；要旧的分批模式得显式给 `--batch`
+  （两者互斥，同给 → 退出码 2）。库层 `run_rewrite` 的缺省仍是分批，CLI 的缺省在
+  `ar.cli._normalize_run_mode` 里归一（见 README §2）；
 - **`decisions.json` 不带 `figure` / `figure_error` / `deferred` / `fact_declarations` / `plan_action`**
   （决策记录只留动作与依据）；
 - 局部重跑在 `meta` 上追加 `rerun` / `rerun_history[]`，并把 `fidelity` **重置**为未校验

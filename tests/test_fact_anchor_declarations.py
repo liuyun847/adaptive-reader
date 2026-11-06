@@ -695,11 +695,13 @@ def test_rewrite_cli_prints_the_policy_and_the_declarations(run_cli, dirs: Simpl
 
     monkeypatch.setattr(cli, "_make_client", lambda config: FakeChatClient(handler=handler))
     monkeypatch.delenv("AR_API_KEY", raising=False)
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（假模型按提示词里出现的目标段 id 出决策）
     code, output = run_cli(
         "rewrite",
         SOURCE_ID,
         "--reader",
         "local-default",
+        "--batch",
         "--data-dir",
         str(dirs.data),
         "--profiles-dir",

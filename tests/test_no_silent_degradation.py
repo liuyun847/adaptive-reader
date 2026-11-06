@@ -213,7 +213,8 @@ def test_p2_whole_batch_failure_exits_nonzero_with_evidence(
         raise RuntimeError("网关不可用（回归用例假模型）")
 
     client = fake_chat_client(handler=handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是整批失败 / 分批落盘的账）
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
 
     assert code == EXIT_MODEL_PARTIAL, output
     assert "改写不完整" in output, output
@@ -379,7 +380,8 @@ def test_p4_checked_flips_only_after_check(
 ) -> None:
     """``rewrite`` 落 ``checked: false``；``check`` 通过后才写 ``true`` + ``counts``。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
+    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（这条用例只关心 checked 的翻转时机）
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
     assert code == EXIT_OK, output
 
     fidelity = read_fidelity(rewrite_env.target)

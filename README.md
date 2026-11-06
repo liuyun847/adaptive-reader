@@ -3,6 +3,12 @@
 给一段材料，先摸清读者知道什么，再把材料改写成更贴合他的版本；读的时候原文收在右侧抽屉，
 遇到不懂的点标记弹讲解卡片。设计见 [DESIGN.md](DESIGN.md)，实施契约见 [PLAN-skeleton.md](PLAN-skeleton.md)。
 
+**2026-11-06 默认跑法换成「逐段对话 + diff 回填」**：`ar rewrite <id>` 不带任何跑法开关时，
+等价于 `--per-paragraph --conversation --conversation-diff`——同一上下文里既有原文全文、也有前文
+改动过的内容，且只以字符级 diff 回填（最省）。要旧的分批模式：**显式加 `--batch`**
+（可配 `--max-chars-per-batch`）；`--batch` 与 `--per-paragraph` / `--conversation` /
+`--conversation-digest` / `--conversation-diff` **互斥**（同给 → 退出码 2 + 点名文案）。
+显式给了开关的老命令行为不变，变的只有「什么都不传」这一种。逐项见 §2。
 **2026-10-22 补上「画像」页面入口**：阅读器页顶栏新增「画像」面板，做**概念自评**与
 **事实锚口径**两件此前只能命令行 / URL / 手改 `profile.yaml` 的事；分别写
 `POST /api/profile/rating` / `POST /api/profile/preference`，写回即刷新画像指纹。
@@ -20,8 +26,8 @@
 3. **一次性基线**：`ar baseline <id>`，单次调用吃全文、吐全篇，只写 `data/<id>/_eval/`，
    不碰三份主产物；用于和分批 / 逐段做成本与保真对照。
 4. **五版对照**（分批 / 逐段串行 / 逐段并发 / 逐段对话 / 一次性）见 §2.1.2：
-   分批仍是默认首选；逐段并发用约 4 倍 prompt 换回接近的墙钟；逐段对话更保守（0 展开 / 1 压缩），
-   一次性基线最便宜但 25 段只改了 1 段。
+   分批墙钟与 token 都最低（2026-11-06 起要显式 `--batch` 才走它）；逐段并发用约 4 倍 prompt 换回接近的墙钟；
+   逐段对话更保守（0 展开 / 1 压缩），一次性基线最便宜但 25 段只改了 1 段。
 5. **修掉一个段数 bug**：改写真身带空行会把 `rewritten.md` 切成多段（逐段模式实测踩到），
    现在并成同一段并记一条可见降级。
 
@@ -205,14 +211,18 @@ uv run ar --help
 uv run ar ingest  <文件路径> --id <source_id>     # 摄取 → source.md + source.meta.json
 uv run ar analyze <source_id>                     # 调模型抽概念 → concepts.json
 uv run ar analyze <source_id> --check-only        # 只校验已有 concepts.json，不调模型
-uv run ar rewrite <source_id> --reader local-default   # 逐段决策 + 改写 → decisions.json + rewritten.md + changes.json
+uv run ar rewrite <source_id> --reader local-default   # 默认跑法 = 逐段对话 + diff 回填 → decisions.json + rewritten.md + changes.json
+                                                     #   （等价于 --per-paragraph --conversation --conversation-diff，2026-11-06 起）
+uv run ar rewrite <source_id> --batch             # 显式回到旧的分批模式（合并请求，粒度见 --max-chars-per-batch）
+uv run ar rewrite <source_id> --batch --max-chars-per-batch 400   # 分批 + 更细的粒度（25 段会切成更多次请求）
 uv run ar rewrite <source_id> --only p012,p014    # 局部重跑：只重跑这些段，与既有产物逐段合并
 uv run ar rewrite <source_id> --retry-failed      # 局部重跑：只重跑上次没被改写的段（meta.model_errors ∪ unplanned_paragraphs）
 uv run ar rewrite <source_id> --from-signals      # 局部重跑：只重跑行为信号算出的受影响段（读 events.jsonl，不写画像）
-uv run ar rewrite <source_id> --per-paragraph --concurrency 1   # 逐段循环（串行）：一段一请求 + 校验回灌重试
-uv run ar rewrite <source_id> --per-paragraph --concurrency 4   # 逐段循环（并发上限 4）
-uv run ar rewrite <source_id> --per-paragraph --conversation     # 逐段对话：原文与已改内容留在同一上下文（强制串行）
-uv run ar rewrite <source_id> --conversation-digest              # 逐段对话的上下文瘦身（与上一条同用：只回填一行摘要）
+uv run ar rewrite <source_id> --per-paragraph --concurrency 1   # 显式逐段循环（串行）：一段一请求 + 校验回灌重试
+uv run ar rewrite <source_id> --per-paragraph --concurrency 4   # 显式逐段循环（并发上限 4）
+uv run ar rewrite <source_id> --per-paragraph --conversation     # 显式逐段对话（不带 diff）：原文与已改内容留在同一上下文（强制串行）
+uv run ar rewrite <source_id> --per-paragraph --conversation --conversation-digest  # 逐段对话 + 上下文瘦身（只回填一行摘要；与 diff 互斥）
+uv run ar rewrite <source_id> --per-paragraph --conversation --conversation-diff    # 逐段对话 + diff 回填（= 默认档，写全只为看清组成）
 uv run ar rewrite <source_id> --plan-first                       # 两遍式：先一次调用给全篇打动作标，再按原模式照计划改写
 uv run ar baseline <source_id> --reader local-default           # 一次性整篇改写基线（只写 data/<id>/_eval/）
 uv run ar check   <source_id>                     # 锚点校验 + 事实锚校验（数字 / 引号引文 / 书名号《》+ 段缺失）
@@ -297,8 +307,16 @@ uv run python tools/gen_status.py --skip-web           # 跳过前端那套（�
 
 `rewrite` 的选项：`--reader`（读者 id，默认 `local-default`）、`--mode free|strict`
 （默认 `free`；`strict` 是**预留插口**，一期不实现，遇到即报错 + 退出码 3、不写任何产物）、
-`--max-chars-per-batch`（合并请求的粒度，默认 1100 字符：25 段合并成 4–6 次请求，省 token），
-外加第四批的三个**互斥**重跑参数 `--only` / `--retry-failed` / `--from-signals`（见上表）。
+`--max-chars-per-batch`（**分批的**合并粒度，默认 1100 字符：25 段合并成 4–6 次请求，省 token；
+只在 `--batch` 下生效），外加第四批的三个**互斥**重跑参数 `--only` / `--retry-failed` /
+`--from-signals`（见上表）。
+
+**跑法（2026-11-06 起默认 = 逐段对话 + diff 回填）**：`ar rewrite <id>` **不带任何跑法开关**时，等价于
+`--per-paragraph --conversation --conversation-diff`——同一上下文里累积原文与已改内容，上一轮只回填
+「原文→改写」的字符级 diff（原文全文本来就在固定前缀里），**强制串行**（产物 `meta.concurrency: 1`、
+`meta.planning_mode: conversation`、`meta.conversation_diff: true`）。`--batch` 是回到旧的分批模式的
+**唯一入口**，与那四个跑法开关**互斥**（同时给 → 退出码 2 + 点名文案，不静默取其一）；
+**显式给了开关的老命令行为不变**，变的只有「什么都不传」这一种。
 `--per-paragraph` 切到**逐段循环**（一段一请求；`--concurrency` 默认 4、`1` = 串行；
 `--validation-retries` 默认 2：校验不过就把差异回灌到 user 末尾重试，次数用尽仍不过则该段
 不写模型稿、按保持原文处理并进 `unplanned`）。这些参数只在 `--per-paragraph` 下生效。
@@ -309,6 +327,12 @@ uv run python tools/gen_status.py --skip-web           # 跳过前端那套（�
 **上下文瘦身**：上一轮塞回 transcript 的不再是整段 JSON，而是一行摘要（`p001 keep` /
 `p002 expand：<改写后正文>`），`why` / `confidence` 这些外壳不进上下文（原始 JSON 仍用于
 本轮校验解析）。关着时 transcript 与之前**逐字一致**，开了才在产物 `meta` 追加 `conversation_digest: true`。
+`--conversation-diff`（必须与 `--per-paragraph --conversation` 同用，且与 `--conversation-digest` **互斥**）
+是这条模式的**diff 回填**：上一轮塞回 transcript 的不是整段 JSON、也不是改写后的正文，而是「改了什么」——
+首行 `p005 expand（+412/−0 字）`（新增 / 删掉多少字），下面按 `＋`（改写里新增）/ `－`（原文里删掉）列出
+**字符级**片段（单片段截到 160 字、单段正文合计 600 字上限，超出的只留一行 `…（还有 N 个片段未列出）`）。
+原文全文本来就在固定前缀（`{full_text_block}`）里，所以只要看得见差异就够；`keep` / 正文未改的 `illustrate`
+只占一行。关着时 transcript 与产物**逐字节不变**，开了才在产物 `meta` 追加 `conversation_diff: true`。
 `--plan-first`（2026-10-19，两遍式；2026-10-31 起提示词版本 `plan-v2`，与第二遍共享同一段前缀）先把「动作决策」单独跑一遍：
 一次调用给全篇每段打动作标（展开 / 压缩 / 保持 / 配图，**不写任何正文**），再把这份计划当**固定上下文**
 （`{plan_section}`，全文块之后、本次段号之前）进第二遍的原有模式（分批 / 逐段 / 逐段对话都行）。
@@ -318,7 +342,8 @@ uv run python tools/gen_status.py --skip-web           # 跳过前端那套（�
 `meta.plan_reused`）；旧产物没有计划、或这三项对不上就**重新全篇打标**（多一次请求）。
 不带 `--plan-first` 的局部重跑也按旧计划执行那几段：旧计划里没有它的条目时，段 id 进
 `meta.plan_not_applied` 并在命令行点名（不许静默降级成单遍）。`meta.plan_missing`（第一遍漏了
-哪几段）**不改退出码**（它不是「有段落没被改写」）。两个新开关**互不冲突**，可以同时开。
+哪几段）**不改退出码**（它不是「有段落没被改写」）。`--plan-first` 与 `--conversation-digest` /
+`--conversation-diff` **互不冲突**（可以同时开），但后两者**互斥**（见上）。
 `--help` 里的文案与本节一致（`ar feedback --help` 同样写明默认 dry-run、`--apply` 才写盘、
 内容逐字相同则不写）。
 
@@ -431,7 +456,7 @@ temperature 0.6 的随机性没有做重复实验摊平。
 
 | 版本 | 调用 | 墙钟 | prompt | completion | 前缀缓存 | 文本改动段 | 动作 | `ar check` |
 |---|---|---|---|---|---|---|---|---|
-| 分批（默认，6 批） | 6 | 71.7 s | 35,535 | 26,779 | 23,040（65%） | 5 段 | expand 4 / compress 1 / keep 16 / illustrate 4 | 通过，1 条多申报 |
+| 分批（`--batch`，6 批；2026-11-06 之前是默认） | 6 | 71.7 s | 35,535 | 26,779 | 23,040（65%） | 5 段 | expand 4 / compress 1 / keep 16 / illustrate 4 | 通过，1 条多申报 |
 | 逐段串行（`--concurrency 1`） | 25 | 320.7 s | 138,342 | 40,581 | 136,832（99%） | 5 段 | 同上 | 通过 |
 | 逐段并发（`--concurrency 4`） | 26（25 + 1 次校验重试） | 93.1 s | 143,935 | 39,071 | 142,208（99%） | 5 段 | 同上 | 通过 |
 | 逐段对话（`--conversation`） | 25 | 179.6 s | 214,033 | 10,633 | 205,312（96%） | 1 段 | expand 0 / compress 1 / keep 20 / illustrate 4 | 通过 |
@@ -439,7 +464,7 @@ temperature 0.6 的随机性没有做重复实验摊平。
 
 读法：
 
-- **分批仍是默认首选**：墙钟与 token 都最低；事实锚全过。逐段串行的 completion 是它的 1.5 倍、
+- **分批（`--batch`；2026-11-06 之前是默认）墙钟与 token 都最低**：事实锚全过。逐段串行的 completion 是它的 1.5 倍、
   prompt 是近 4 倍——25 次调用每次都要重新推理一遍，缓存只能省 prompt 的钱，省不了 completion。
 - **逐段并发把墙钟压回同量级**（93 s vs 72 s），代价是 prompt 14.4 万（99% 命中，按缓存价计）与一次
   校验重试；适合「要逐段校验、又等不起串行」的场合。
@@ -542,7 +567,8 @@ p021 expand→keep、p023 compress→keep）。
 
 - **对话上下文本身造成的锚定很小**：同材料同日、独立逐段 vs 逐段对话 = xuexi 7 vs 7（零差）、
   capital 5 vs 4（少 1 段）。原先「capital 被明显锚定（0 展开）」的印象，主要来自 2026-10-18 那次
-  `temperature 0.6` 的单次跑，**不能**作为「上下文累积导致锚定」的证据。
+  `temperature 0.6` 的单次跑，**不能**作为「上下文累积导致锚定」的证据。（2026-11-05 三次重复：
+  xuexi 展开均值 7.67 vs 5.00，但判定仍是『未超噪声』；见下一小节。）
 - **方向一致，但幅度未超噪声**：上下文瘦身（`--conversation-digest`）在两份材料上都把模型推向**保守**——
   xuexi 7→5、capital 4→1，方向一致；但段级差异只有 4 / 25 与 3 / 25，落在当天实测的**同配置重跑噪声带
   （4–5 / 25）**内。因此只能记为「**方向一致、幅度未超噪声**」，**不能**判为已证实效应——详见本节末尾的
@@ -554,7 +580,8 @@ p021 expand→keep、p023 compress→keep）。
 - **digest 的账**：prompt 少 5.0%（xuexi）与 11.5%（capital）、缓存命中率 94%→97%，但重试请求更多
   （26→30、27→28），省下的 prompt 有一部分被多出的请求吃回去；它换来的是「更保守」，不是「更省钱更好改」。
 
-限制：① **已做**两档同配置重跑（见本节末尾「噪声底线与打乱顺序对照」），**噪声底线 4–5 / 25 段**；此前那句
+限制：① **已做**两档同配置重跑（见本节末尾「噪声底线与打乱顺序对照」），**噪声底线逐档不等**
+（2026-11-05 三次重复实测 2.00–7.33 段 / 25，见本节「每档 3 次重复：一致性分布（2026-11-05）」）；此前那句
 「噪声量级 1 段」是跨日期重复的间接推断，低估了一个量级，已作废；② capital 的
 2026-10-18「0 展开」记录**不可直接比**（`temperature 0.6` vs `0.2`），既不能拿来估噪声，也不能拿来证明
 「对话被锚定」；③ **已做**打乱顺序对照（xuexi 25 段、seed `20261103`），两档各变 6 / 25，幅度与噪声同量级、
@@ -615,12 +642,65 @@ p021 expand→keep、p023 compress→keep）。
   第 5（前面没有定义）判展开，被挪到第 24 位后改判保持。这些只作**线索**记录，不当结论。
 - **p005 是波动最大的段**：X-A expand、X-A2 keep、X-B2 expand、X-B2r keep、S-A keep、S-B2 keep——6 次里翻面
   3 次。
-- **要定论必须加重复**：每档 ≥3 次重复、用一致性分布判，而不是再改提示词或再换材料。
+- **已加重复（2026-11-05）**：每档 3 次重复已跑完——13 对可比比较里 0 对同时越过 max(d_within)
+  与 p ≤ 0.05，逐档 d_within 2.00–7.33 段；详见本节「每档 3 次重复：一致性分布（2026-11-05）」。
 
 > **本节推翻了 §2.1.4 前面「digest 更保守是真效应」的读法**：方向在两份材料上确实一致（xuexi 7→5、capital
 > 4→1），但段级差异只有 4 / 25 与 3 / 25，落在同配置重跑 4–5 / 25 的噪声带内，只能记为「方向一致、幅度未超
 > 噪声」。同样，前面读法里「段间依赖未隔离」与「同条件重复没做」（含限制①③）也已被本节取代。两者不一致时
 > **一律以本节为准**。
+>
+> （2026-11-05 三次重复：这条方向判断在 xuexi 上被推翻、capital 上幅度缩小到噪声内，见下一小节。）
+
+#### 每档 3 次重复：一致性分布（2026-11-05）
+
+条件与上一节逐字相同（档位参数、材料、`temperature 0.2`、`prompt_version rewrite-v7`、读者 `local-default`），
+只把每档从 1 次改成 **3 次**：8 档共 24 次跑，全部 `exit=0` / `check_exit=0`；比较单位仍是 25 段，
+打乱版先按 `_material/permutation.json` 的 `new_to_orig` 折回原 id。
+
+| 档 | 展开区间 | 改动段区间 | 3/3 一致段 | d_within（段数） |
+|---|---|---|---|---|
+| X-A | 6–9 | 6–9 | 17 | 5.33 |
+| X-B2 | 3–7 | 3–8 | 18 | 4.67 |
+| X-Bd | 5–11 | 5–11 | 18 | 4.67 |
+| S-A | 9–11 | 9–11 | 14 | 7.33 |
+| K-A | 2–5 | 3–6 | 22 | 2.00 |
+| K-B2 | 0–3 | 1–4 | 22 | 2.00 |
+| K-Bd | 0–3 | 0–3 | 21 | 2.67 |
+| S-B2 | 0–7 | 1–8 | 14 | 7.33 |
+
+表里 d_within 写的是**段数**（= 25 段里动作不同的段数；`summary.json` 里的 d 是比例，0.213 这种）。
+
+判据（写死）：**超出同档噪声** = d_between > max(两档 d_within) **且** 精确置换检验 p ≤ 0.05
+（两档 6 次跑枚举 C(6,3)=20 种分组，**p 的最小分辨率 0.05**，统计量取「两组多数动作不同的段数」）；
+**未超噪声** = d_between ≤ max(两档 d_within)；其余 = 居中，n=3 证据不足。
+
+13 对可比比较（7 对换形态 + 2 对换顺序 + 4 对跨两者）结果：**0 对超噪声**、4 对未超噪声（X-A vs X-B2、
+K-B2 vs K-Bd、X-A vs S-A、X-B2 vs S-B2）、9 对居中；最接近的是 X-B2 vs X-Bd（6.33 段 vs 基线 4.67 段、
+多数差异 7 段、p = 0.10）。
+
+- **打乱顺序仍未超噪声**：X-A vs S-A 6.00 段（基线 7.33）、X-B2 vs S-B2 7.33 段（基线 7.33），p 都是 0.80，
+  段级稳定差异段 0 / 1 段。11-03 的结论继续成立，理由从「与噪声带同量级」换成「d_between ≤ 逐档 d_within」。
+- **11-03 的「digest 在两份材料上都把模型推向保守」不成立**：先把口径对齐——11-03 那句「capital 4→1」的
+  单位是**改动段**（expand + compress），K-B2 改动段 4 → K-Bd 1，同两档的展开是 3→1，所以同口径要比改动段。
+  同口径（改动段 3 次均值）：xuexi 5.33（3/8/5）→ 8.67（5/10/11）**反向**；capital 2.00（4/1/1）→ 1.33（3/0/1）
+  **同向但幅度缩小**（落在档内噪声内：K-B2 d_within 2.00 段、K-Bd 2.67 段），单次 4→1 的幅度**没有复现**；
+  按展开口径：xuexi 5.00（3/7/5）→ 8.67（5/10/11）反向、capital 1.00（3/0/0）→ 1.00（3/0/0）零差。
+  两对的段级稳定差异段只有 1 段与 0 段。
+- **噪声不是一条带，是逐档一个数**：capital 2.00–2.67 段、xuexi 原序 4.67–5.33 段、打乱版 7.33 段（3.7 倍）。
+  11-03 的「4–5 / 25」只对 X-A / X-B2 成立；打乱版上同一份设计能分辨的最小效应是 capital 的 3.7 倍。
+- **p005 不是波动最大的段**：它 5 档 3/3 一致（X-A 展开、K-A / K-B2 / K-Bd / S-B2 保持），24 次里展开 7 /
+  保持 17；真正过半档翻面的是 p006 / p009 / p019 / p020（各 5 档）与 p023（4 档）。
+- **n=3 仍分不开，要多少次**：按本次噪声外推（逐档逐段 π + 独立翻面模型 + 蒙特卡洛），分辨 2 / 3 / 5 段真差异
+  需每档约 **6 / 5 / 3 次**；8 档 × 6 次 ≈ 1,200 请求（最乐观；逐对 5–8 次，按最差的一对要 8 次 ≈ 1,600 请求；本次 24 次共 633 请求）。
+
+限制：① n=3 的功效有限，p 的分辨率被锁在 0.05，观测值不是唯一最大就到不了显著；② `model` 24 次全是
+`deepseek-v4.1-flash`，但服务方（commandcode / opencode-go / ju-liu）与 `temperature` 都无法从产物自证；
+③ 两条 lane 并发，墙钟不可横向比；④ 动作只有四个类别，不反映改写幅度与质量。
+
+产物：`data/_eval/conversation-anchor-2026-11-05/report.md`（表格版报告）、同目录 `summary.json`（全部指标）、
+`matrix.json`（8 档 × 3 次 × 25 段动作矩阵，含 S-* 折回原 id 视图）、`analyze.py`（唯一产出脚本，纯离线）；
+`_runs/runs.jsonl` 24 行原始记录未清理。
 
 ## 3. 产物与数据模型
 
@@ -710,6 +790,7 @@ p021 expand→keep、p023 compress→keep）。
 | `plan_reused` | 两份 meta | `true` / `false` = 这一轮**有没有沿用**旧产物里的计划（只有「局部重跑 + 旧产物有计划」时才出现这格；复用 = 0 次打标请求） |
 | `plan_not_applied` | 两份 meta | 目标段里**没能注入旧计划**的段 id。旧计划没有它的条目 / 口径对不上时出现，同时命令行点名（不算 `unplanned`、不改退出码） |
 | `conversation_digest` | 两份 meta | `true` = 逐段对话用了上下文瘦身（`--conversation-digest`）。**只在开时为 true** |
+| `conversation_diff` | 两份 meta | `true` = 逐段对话用了 diff 回填（`--conversation-diff`）。**只在开时为 true**；与 `conversation_digest` 互斥 |
 
 同一次改写里，**计划与执行不一致的段**还会在 `changes[i].plan_action` 上留下计划里那一个动作
 （**为真才出现**，照 `fact_declarations` 的先例：一致时不写，免得每段多一个永远相同的键）；
@@ -898,7 +979,8 @@ overrides: []
 
 ### 逐段决策与改写（M3）
 
-- `src/ar/rewrite.py::planDecisions()`：默认把 25 段按 `--max-chars-per-batch`（默认 1100 字符）
+- `src/ar/rewrite.py::planDecisions()`：**库层缺省**（= CLI 的 `--batch`；2026-11-06 起 CLI 不带开关时
+  走的是逐段对话 + diff 回填，见 §2）把 25 段按 `--max-chars-per-batch`（默认 1100 字符）
   合并成 4–6 批，**先串行跑第 1 批（预热提示词前缀）、再并发跑其余批次（上限 4）**，返回的
   `decisions` 仍然**每段一条**。第 1 批失败按既有降级路径处理（该批退回原文并记
   `meta.model_errors`），不影响其余批次；逐批 token 与缓存命中记在 `meta.batch_usage[]`。
