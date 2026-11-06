@@ -463,8 +463,6 @@ def test_cli_prints_the_why_profile_account(
         "sample",
         "--reader",
         READER,
-        # 2026-11-06 起默认是 diff 对话，这里显式回到分批（假模型按提示词里的段 id 批量出决策）
-        "--batch",
     )
 
     assert code == 0, output

@@ -24,11 +24,17 @@ import pytest
 
 from ar.errors import EXIT_MODEL_PARTIAL, EXIT_OK, EXIT_USAGE, EXIT_VALIDATION
 from ar.fidelity import compare_blocks
-from ar.rewrite import CheckOutcome, check_fidelity, fidelity_problems, run_rewrite
+from ar.rewrite import (
+    CheckOutcome,
+    _finalize_items,
+    check_fidelity,
+    fidelity_problems,
+    run_rewrite,
+)
 from test_rewrite import (  # noqa: I001 - 同一 tests 目录里的共享素材与夹具
     FAKE_NUMBERS,
-    batch_text,
     prompt_ids,
+    request_text,
     _copy_doc_dir,
     fake_handler_for,
     fake_run,
@@ -204,17 +210,16 @@ def test_fidelity_problems_can_render_persisted_mismatches() -> None:
 
 
 # --------------------------------------------------------------------- P2 --
-def test_p2_whole_batch_failure_exits_nonzero_with_evidence(
+def test_p2_whole_run_failure_exits_nonzero_with_evidence(
     run_cli, rewrite_env: SimpleNamespace, fake_chat_client
 ) -> None:
-    """负向对照：模型整批必抛 → ``rewrite`` 退出码 6、产物留证、stdout 点名受影响段。"""
+    """负向对照：模型每次调用必抛 → ``rewrite`` 退出码 6、产物留证、stdout 点名受影响段。"""
 
     def handler(messages):  # noqa: ANN001
         raise RuntimeError("网关不可用（回归用例假模型）")
 
     client = fake_chat_client(handler=handler)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是整批失败 / 分批落盘的账）
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
 
     assert code == EXIT_MODEL_PARTIAL, output
     assert "改写不完整" in output, output
@@ -224,11 +229,19 @@ def test_p2_whole_batch_failure_exits_nonzero_with_evidence(
 
     payload = json.loads((rewrite_env.target / "changes.json").read_text(encoding="utf-8"))
     errors = payload["meta"]["model_errors"]
-    assert errors, "产物里没有 model_errors：失败批次没有留下可读证据"
+    assert errors, "产物里没有 model_errors：失败的请求没有留下可读证据"
     assert errors[0]["batch"] and errors[0]["paragraphs"] and errors[0]["error"], errors
-    # 批次错误文案统一走 ar.llm.failure_message：带尝试次数与末次错误码（策略是「不重试」→ 已试 1 次）
-    assert "已试 1 次，末次 UNKNOWN" in errors[0]["error"], errors[0]["error"]
-    assert set(errors[0]["paragraphs"]) == {"p001", "p002", "p003", "p004", "p005", "p006"}
+    # 失败文案带「哪一次调用失败 + 根因」：这里模型直接抛 RuntimeError，根因要原样看得见
+    assert "网关不可用" in errors[0]["error"], errors[0]["error"]
+    # 逐段模式：一段一条请求，所以每条失败只点名它自己那一段
+    assert {pid for item in errors for pid in item["paragraphs"]} == {
+        "p001",
+        "p002",
+        "p003",
+        "p004",
+        "p005",
+        "p006",
+    }
     # 失败归失败，变更账仍然是「每段一条」（check 的完整性校验以此为据）
     assert len(payload["changes"]) == 6
     assert payload["meta"]["rewrite_incomplete"] is True
@@ -242,48 +255,44 @@ def test_p2_whole_batch_failure_exits_nonzero_with_evidence(
     assert "改写不完整" in output and "p001" in output, output
 
 
-def test_p2_partial_batch_failure_also_exits_nonzero(dirs: SimpleNamespace, fake_chat_client) -> None:
-    """只有一批坏掉时也是「有段落没被改写」：不许因为别批成功就算成功。"""
+def test_p2_partial_request_failure_also_exits_nonzero(dirs: SimpleNamespace, fake_chat_client) -> None:
+    """只有一次请求坏掉时也是「有段落没被改写」：不许因为别段成功就算成功。"""
     doc = write_fake_doc(dirs)
     ok_handler = fake_handler_for(doc)
 
     def handler(messages):  # noqa: ANN001
         prompt = messages[-1]["content"]
-        # 认准「这一段在本批里」：`[p001] ` 只会出现在段落块里（提示词的 JSON 例子里是 "paragraph":"p001"）
-        if "[p001] " in batch_text(prompt):
-            raise RuntimeError("这一批的网关抖了（回归用例假模型）")
+        # 认准「这一次问的就是这一段」：`[p001] ` 只会出现在段落块里（JSON 例子里是 "paragraph":"p001"）
+        if "[p001] " in request_text(prompt):
+            raise RuntimeError("这一次的网关抖了（回归用例假模型）")
         return ok_handler(messages)
 
     client = fake_chat_client(handler=handler)
-    # 每 40 字符一批，让「只有一部分批次失败」真的可构造（默认 1100 字符会把 7 段并成一批）
-    outcome = run_rewrite(
-        "fake-doc", dirs.data, dirs.profiles, "local-default", client, max_chars_per_batch=40
-    )
-    assert outcome.model_errors, "批次失败没有被记进 model_errors"
-    assert len(outcome.model_errors) < outcome.batch_count, "这个用例需要「部分批次失败」的现场"
+    outcome = run_rewrite("fake-doc", dirs.data, dirs.profiles, "local-default", client)
+    assert outcome.model_errors, "失败的请求没有被记进 model_errors"
+    assert len(outcome.model_errors) < outcome.batch_count, "这个用例需要「只有一部分请求失败」的现场"
     assert outcome.incomplete is True
     assert "p001" in outcome.unplanned_paragraphs
-    # 没失败的那几批照常改写：产物可用（不是全废），但退出码必须报 6
+    # 没失败的那几段照常改写：产物可用（不是全废），但退出码必须报 6
     assert any(decision.action == "expand" for decision in outcome.decisions)
     fidelity = read_fidelity(dirs.data / "fake-doc")
     assert fidelity["checked"] is False
 
 
-def test_p2_missing_decisions_without_batch_failure_also_exit_nonzero(
+def test_p2_missing_decisions_without_a_request_failure_also_exit_nonzero(
     dirs: SimpleNamespace, fake_chat_client
 ) -> None:
-    """模型没报错、但少给了决策 → 那些段同样「一个字没改」，也要非零退出。"""
+    """模型没报错、但答的是别的段（等于没给决策）→ 那些段同样「一个字没改」，也要非零退出。"""
     write_fake_doc(dirs)
 
     def handler(messages):  # noqa: ANN001
-        ids = prompt_ids(messages[-1]["content"])
         return json.dumps(
             {
                 "decisions": [
                     {
-                        "paragraph": ids[0],
+                        "paragraph": "p999",
                         "action": "keep",
-                        "why": {"profile": [], "note": "只回第一段"},
+                        "why": {"profile": [], "note": "答错段"},
                         "confidence": 0.9,
                     }
                 ]
@@ -293,7 +302,7 @@ def test_p2_missing_decisions_without_batch_failure_also_exit_nonzero(
 
     client = fake_chat_client(handler=handler)
     outcome = fake_run(dirs, client)
-    assert outcome.model_errors == [], "这一路不该有批次失败"
+    assert outcome.model_errors == [], "这一路不该有请求失败"
     assert outcome.unplanned_paragraphs, "模型没给决策的段没有被记下来"
     assert outcome.incomplete is True
     assert any("改写不完整" in item for item in outcome.degraded)
@@ -304,7 +313,7 @@ def test_p2_missing_decisions_without_batch_failure_also_exit_nonzero(
 def test_p2_check_reflects_injected_model_errors_in_a_copy(
     run_cli, dirs: SimpleNamespace, fake_chat_client
 ) -> None:
-    """负向对照（副本注入）：事实锚全对，但产物里记着「有批次失败」→ ``check`` 必须非零退出。
+    """负向对照（副本注入）：事实锚全对，但产物里记着「有请求失败」→ ``check`` 必须非零退出。
 
     这条固定的是 `check` 侧的口径：`check` 不许只看事实锚就报「通过」——它得读
     ``changes.json`` 的 ``meta.model_errors``，把「有段落没被改写」这件事一起报出来。
@@ -380,8 +389,7 @@ def test_p4_checked_flips_only_after_check(
 ) -> None:
     """``rewrite`` 落 ``checked: false``；``check`` 通过后才写 ``true`` + ``counts``。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（这条用例只关心 checked 的翻转时机）
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
     assert code == EXIT_OK, output
 
     fidelity = read_fidelity(rewrite_env.target)
@@ -404,8 +412,9 @@ def test_p5_unknown_action_wording_matches_artifact(dirs: SimpleNamespace, fake_
     P5 的原始样本（拿 ``compress`` 当「枚举内未实现」的动作）在 2026-10-13 之后不成立了
     ——四个动作都已实现、``deferred`` 不再有对象。现在守的是同一件事的另一半：
     **枚举外的动作文案说「未标 deferred」，产物里就必须真的没有 deferred 键**；
-    而 ``deferred`` 机制本身仍在（``ar.rewrite.UNIMPLEMENTED_ACTIONS`` 空元组 + 那段文案都保留），
-    这里用一条直调 ``_finalize_items`` 的记账断言把它钉住。
+    而 ``deferred`` 机制本身仍在（``ar.rewrite.UNIMPLEMENTED_ACTIONS`` 空元组 + 那段文案都保留）。
+    逐段模式下这种稿子过不了硬校验（动作必须在四类之内）⇒ 该段保持原文 + ``unplanned``；
+    「未知动作 → keep + 未标 deferred」那句账由直接调 ``_finalize_items`` 的断言钉住。
     """
 
     def handler(messages):  # noqa: ANN001
@@ -438,16 +447,29 @@ def test_p5_unknown_action_wording_matches_artifact(dirs: SimpleNamespace, fake_
     assert by_id["p001"]["action"] == "keep" and "deferred" not in by_id["p001"]
     assert by_id["p002"]["action"] == "keep" and "deferred" not in by_id["p002"]
 
-    # 文案侧：声称「未标 deferred」的条目，产物里就必须真的没有 deferred 键（不许对不上）
+    # 文案侧：硬校验把「动作不在四类之内」判成不可用，降级里点名段 id 与实际动作；
+    # 两种动作（空 / 枚举外）都要看得见，且不许出现「并标 deferred」这种与产物不一致的说法
     for pid in ("p001", "p002"):
-        lines = [line for line in outcome.degraded if line.startswith(f"{pid}：")]
-        assert lines, f"{pid} 的降级没有被记下来（静默降级）"
-        for line in lines:
-            assert "未标 deferred" in line, f"文案与产物不一致（产物没有 deferred 键）：{line}"
+        assert [line for line in outcome.degraded if line.startswith(f"{pid}：")], f"{pid} 的降级没有被记下来（静默降级）"
+    assert any("动作「（空）」不在" in line for line in outcome.degraded), outcome.degraded
+    assert any(f"动作「{UNKNOWN_ACTION}」不在" in line for line in outcome.degraded), outcome.degraded
     assert not [line for line in outcome.degraded if "并标 deferred" in line], "四个动作都实现了，不该再有 deferred 文案"
-    # 未知动作的说明写在 why.note 里，页面上也看得见
-    assert "不在四类之内" in by_id["p001"]["why"]["note"]
-    assert "deferred" in by_id["p001"]["why"]["note"]
+    # 台账口径（库层 helper 单独钉）：「枚举外的动作 → keep + 未标 deferred」这条文案仍在
+    paragraph = {"id": "p001", "text": "原样一段。"}
+    recorded: list[str] = []
+    plan_item = _finalize_items(
+        paragraph,
+        {
+            "paragraph": "p001",
+            "action": UNKNOWN_ACTION,
+            "why": {"profile": [], "note": "假依据"},
+            "confidence": 0.6,
+            "rewrite": "",
+        },
+        degraded=recorded,
+    )
+    assert plan_item.decision.action == "keep" and plan_item.decision.deferred is False
+    assert any("四类之内" in line and "未标 deferred" in line for line in recorded), recorded
 
 
 def test_p5_deferred_mechanism_still_writes_true_only_for_unimplemented_actions() -> None:

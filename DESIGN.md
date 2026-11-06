@@ -335,9 +335,10 @@ overrides:                  # 用户手动推翻，优先级最高，行为信�
   原文全文本来就在固定前缀（`{full_text_block}`）里，所以只要能看见「改了什么」就够；
   开了才在 `meta` 追加 `conversation_diff: true`（关着时 transcript 与产物键集逐字不变）。
   **2026-11-06 起这就是 CLI 的默认跑法**：`ar rewrite <id>` 不带任何跑法开关即
-  `--per-paragraph --conversation --conversation-diff`；要旧的分批模式得显式给 `--batch`
-  （两者互斥，同给 → 退出码 2）。库层 `run_rewrite` 的缺省仍是分批，CLI 的缺省在
-  `ar.cli._normalize_run_mode` 里归一（见 README §2）；
+  `--per-paragraph --conversation --conversation-diff`。同一批改动里**旧的「分批跑法」被彻底删除**
+  （`--batch` / `--max-chars-per-batch` 与库层的切批、预热实现一并删掉）——库层
+  `run_rewrite` / `planDecisions` 也只剩逐段路线（`per_paragraph` 参数随之消失），
+  CLI 的缺省在 `ar.cli._normalize_run_mode` 里归一（见 README §2）；
 - **`decisions.json` 不带 `figure` / `figure_error` / `deferred` / `fact_declarations` / `plan_action`**
   （决策记录只留动作与依据）；
 - 局部重跑在 `meta` 上追加 `rerun` / `rerun_history[]`，并把 `fidelity` **重置**为未校验
@@ -373,12 +374,12 @@ overrides:                  # 用户手动推翻，优先级最高，行为信�
 | `meta.retry_account` | `{tool,requests,retries,codes}` | 汇总：请求数（= 尝试条数，**真实 HTTP 次数**）、重试数、失败过的错误码（去重保序） |
 
 落盘位置：`concepts.json` / `decisions.json` / `changes.json` 的 `meta` 各追加这两个字段；
-`decisions.json` 的 `meta.batch_usage[]` **每条**追加该批 `attempts`；
+`decisions.json` 的 `meta.batch_usage[]` **每条**追加该次请求的 `attempts`（键名照旧，逐段模式下 = 每段一条）；
 `profiles/<reader>/survey.json` 的追问 `call` 事件追加 `attempts`（那一层没有模型调用，不加 `retry_account`）；
 `POST /api/explain` 的响应追加 `attempts`（成功与降级都给；没发请求时是 `[]`）。记账是**先记账再等待**，
 所以进程在等待中被掐断也留得住「第几次失败、等了多久」。
 
-**两个「请求数」分得开**（2026-10-13 复核修复）：`meta.usage.requests` 是**批数**（既有语义，未改），
+**两个「请求数」分得开**（2026-10-13 复核修复）：`meta.usage.requests` 是**请求条数**（既有语义，未改；逐段模式下 = 段数），
 `meta.retry_account.requests` 才是真实 HTTP 次数（含每次重试，最多 6 倍）——CLI 那行账两个都打
 （`请求 6 次（3 批；其中重试 3 次）；tokens：…`），只报批数会把真实请求数严重低估。
 
@@ -419,7 +420,7 @@ overrides:                  # 用户手动推翻，优先级最高，行为信�
 
 | 情况 | 行为 |
 |---|---|
-| 模型超时 / 不可用 | 已生成的部分照常能读；未生成的段落显示原文并标「未改写」，**整条链以退出码 6 结束**（`rewrite` 打印失败批次与受影响段 id，`check` 同码），产物里留 `meta.model_errors` |
+| 模型超时 / 不可用 | 已生成的部分照常能读；未生成的段落显示原文并标「未改写」，**整条链以退出码 6 结束**（`rewrite` 打印失败的那几次请求（第 N–N 段）与受影响段 id，`check` 同码），产物里留 `meta.model_errors` |
 | **模型调用失败**（2026-10-13 重试改造后） | 统一经 `src/ar/llm.py`：只有白名单里的五个码才重试，默认最多 5 次重试（6 次尝试）、退避 500 → 10000 ms（±10% 抖动），上游 `Retry-After` 界内优先、超界放弃重试；`AUTH` / `INVALID_REQUEST` / `QUOTA` / `UNKNOWN` **一次就停**，`NOT_CONFIGURED` 连请求都不发。失败**不抛**，调用方照旧走上一行那条路（部分可读 + 退出码 5/6）；每次尝试的账落 `meta.attempts` / `meta.retry_account`（§4.6），面向用户的文案写「**已试 N 次、末次 `<CODE>`**」（`ar.llm.failure_message`：`/api/explain` 降级 `text`、`ar analyze` / `ar rewrite` 报错、`meta.model_errors[].error` 都是这一句）。**流没有 `[DONE]` 也没有 `finish_reason`** 现在判 `TRANSPORT` 失败并重试（修掉范本自身的盲点），半截正文明丢弃。`retry.mode = "always"`（无上限重试）不实现：写了直接报错、退出码 2 |
 | 模型没给出某段的决策 | 同上一行：该段退回原文、记 `meta.unplanned_paragraphs`，退出码 6（不许因为「别的段成功了」就算成功） |
 | 概念清单抽取失败 | 降级为「无画像」模式（等同原文阅读），明确提示，不静默 |

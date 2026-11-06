@@ -15,13 +15,12 @@
    ——文案与产物必须一致。
    ``illustrate`` 的图定义放在 ``changes[i].figure``（**不进** ``rewritten.md``：该段正文与原文
    逐字节相同，图由前端就地渲染），生成 / 清洗失败则退回 ``keep`` + ``figure_error`` + 可见降级。
-2. **省 token（默认）**：25 段不逐段发请求，按 ``max_chars_per_batch`` 合并成 4–6 次请求；
-   但 ``decisions`` 仍然**每段一条**。缺哪段的决策就补一条可见降级的 ``keep``，绝不假装成功。
-   ``rewrite-v7`` 起另有**逐段循环**（``per_paragraph=True`` / CLI ``--per-paragraph`）：
-   一段一请求、共用同一份全文前缀，校验不过时带反馈重试；请求数 ×25，账单靠缓存命中摊薄。
+2. **逐段请求，决策仍每段一条**：25 段一段一请求（``rewrite-v7``），共用同一份全文前缀，
+   校验不过时带反馈重试；``decisions`` 仍然**每段一条**。缺哪段的决策就补一条可见降级的
+   ``keep``，绝不假装成功。（分批跑法已于 2026-11-06 彻底删除，只剩逐段路线。）
 3. **降级必须可见**（DESIGN §6）：空画像 / 决策缺失 / 模型动作越界 / 调用失败，全部记进
    ``decisions.json`` 与 ``changes.json`` 的 ``meta.degraded``，并打印到 CLI。
-   **批次失败或模型没给决策 ⇒ 有段落根本没被改写**：meta 里记 ``model_errors``（批次 / 受影响段 /
+   **请求失败或模型没给决策 ⇒ 有段落根本没被改写**：meta 里记 ``model_errors``（请求 / 受影响段 /
    错误）与 ``unplanned_paragraphs``，CLI 以退出码 6 结束（``ar check`` 同码），绝不写成成功。
 4. ``mode`` 默认 ``free``（自由重述 + 事实锚）。``strict`` 是预留插口：**未实现即报错**，
    不静默按 free 跑。
@@ -29,26 +28,26 @@
    （逐段事实锚比对还没跑），避免只看 rewrite 产物的人误读成「已查过、干净」。
 6. **0 比对项 = 检查器空跑 = 失败**：事实锚比对一项都没比（空文档）时不许报通过。
 7. **前缀缓存（prompt caching）**：提示词里会变的部分全部排在 user 末尾（见 ``ar.prompts``
-   的「前缀缓存纪律」），且**先跑完第 1 批预热前缀、再并发其余批次**
-   （``_plan_batches_warmup``）——6 批同时首发谁都吃不到刚建好的缓存。
-   命中量逐批记在 ``meta.batch_usage[].cached_tokens``、合计记在 ``meta.usage.cached_tokens``
+   的「前缀缓存纪律」），命中量**逐次请求**记在 ``meta.batch_usage[].cached_tokens``
+   （键名照旧，口径 = 每次请求一条）、合计记在 ``meta.usage.cached_tokens``
    （网关没上报该字段时为 ``null``，不编造成 0）。
-   ``rewrite-v7`` 起**全文**也进固定上下文（``{full_text_block}``）：同一材料的 6 批 / 25 段
+   ``rewrite-v7`` 起**全文**也进固定上下文（``{full_text_block}``）：同一材料的 25 段
    共享同一份「通用块 + 材料块 + 全文」前缀（capital-v1-ch01 实测 9889 字符 / 5364 token），
-   逐段模式沿用同一套提示词与同一份全文；校验反馈只追加在 user 末尾，不破坏前缀。
-   **所有批次（含第 1 批预热批）都在工作线程里跑**：调用链最终落到 ``asyncio.run``
+   每段沿用同一套提示词与同一份全文；校验反馈只追加在 user 末尾，不破坏前缀。
+   **每次请求都在工作线程里跑**：调用链最终落到 ``asyncio.run``
    （``ar.llm.call``），在已有运行中事件循环的调用方里就地调用会抛
    ``RuntimeError: asyncio.run() cannot be called from a running event loop``。
    线程里没有运行中的事件循环，于是 async 调用方与 CLI 走同一条路（与 ``ar.explain`` /
    ``ar.survey`` 在 async 路由里 ``await asyncio.to_thread(tools.run_tool, …)`` 同一条纪律）。
+   （同轮并发首发谁都吃不到刚建好的缓存：这是 2026-10-08 的实测结论，与本次删除的分批预热无关。）
 8. **读者背景算画像**（PLAN-background-survey §2 拍板 2 / §6.4）：``profiles/<reader>/profile.yaml``
    的顶层键 ``background``（读前背景问卷）非空即 ``profile_used: true``，``profile_note`` 把
    「只有概念 / 只有背景 / 两者都有」三种情况分开写；素描（``ar.survey.render_sketch``，逐字稳定、
    ≤400 字符）进提示词的「读者背景」固定块，产物 meta 追加 ``background_used`` /
    ``background_fingerprint``；每段的背景依据只写在 ``why.note`` 里，``why.profile`` 的元素格式不变。
    背景一变 ``background_fingerprint`` 就变——旧产物与新产物不可直接比（契约 §14）。
-9. **局部重跑**（PLAN-actions-feedback §6）：``run_rewrite(..., targets=…)`` 只对目标段发请求，
-   每批与目标段取交集、空交集**不调模型**；结果由 :func:`merge_artifacts` **逐段 patch-in-place**
+9. **局部重跑**（PLAN-actions-feedback §6）：``run_rewrite(..., targets=…)`` 只对目标段发请求
+   （非目标段**一次都不调模型**）；结果由 :func:`merge_artifacts` **逐段 patch-in-place**
    合进既有三份产物（未重跑段逐字节保留、``fidelity`` 重置为未校验、账记本次、
    ``meta.rerun`` / ``meta.rerun_history[]`` 留痕、``model_errors`` / ``unplanned_paragraphs`` /
    ``rewrite_incomplete`` 按合并后的真实状态重算）。前置校验不过（产物缺一份、条数对不上）
@@ -83,24 +82,24 @@
    在拼装决策时判），并**只照读者自己的自评**兜底补齐 ``why.profile`` + 在 ``why.note`` 里留下
    补齐的出处；读者本来就没有概念自评时**不误报、不补齐**。CLI 另打一行 ``why.profile`` 的账
    （几段有引用 / 几段空 / 哪几段是补齐的）。
-13. **逐段循环 / 逐段对话 + 校验回灌**（``rewrite-v7``，opt-in）：``per_paragraph=True`` 时一段一请求
+13. **逐段循环 / 逐段对话 + 校验回灌**（``rewrite-v7``，2026-11-06 起是**唯一**路线）：一段一请求
    （``conversation=True`` 则改成同一份 messages 里累积原文与已改内容、强制串行），
    先做**硬校验**（决策存在、动作在四类内、压缩更短 / 展开更长、句末标点、事实锚按读者口径比对），
    不过就把具体差异写进 user 末尾重试（``validation_retries`` 次上限）；
    次数用尽仍不过 ⇒ 这一段**不写模型稿**、按保持原文 + ``unplanned``（退出码 6）。
-   并发 ``concurrency<=1`` 串行、否则并发上限；产物结构与分批模式一致
-   （``batch_usage`` 每段一条、``meta.planning_mode`` 标明调度方式）。
+   并发 ``concurrency<=1`` 串行、否则并发上限；``batch_usage`` 每段一条（键名照旧，
+   口径 = 每次请求一条）、``meta.planning_mode`` 标明调度方式。
 14. **两遍式改写**（``--plan-first``，``plan-v2``，opt-in）：**第一遍一次调用只打动作标**
     （每段一个 expand / compress / keep / illustrate，**不写任何正文**），这份计划作为**固定上下文**
     的一部分（``{plan_section}``，排在全文块之后、本次段号之前）进第二遍，第二遍仍按原模式
-    （分批 / 逐段 / 逐段对话）改写。不写正文时模型没有「别把原文改坏」的压力，动作决定更敢下手。
+    （逐段 / 逐段对话）改写。不写正文时模型没有「别把原文改坏」的压力，动作决定更敢下手。
     产物 ``meta`` **追加** ``plan_first` / ``plan` / ``plan_missing` / ``plan_usage` /
     ``plan_request_count` / ``plan_attempts` / ``plan_retry_account` / ``plan_prompt_version`；
     某段的计划动作与最终动作不同时，``changes[i].plan_action`（**为真才出现**）留下计划里那一个。
     **退出码语义不变**：``plan_missing``（第一遍漏了哪几段）**不算** ``unplanned_paragraphs``，
     计划与执行不一致同样不触发退出码 6——它们是「计划不完整 / 改主意了」的可见记录，不是「没改写」。
     ``plan-v2``（2026-10-31）把第一遍的提示词改成「改写那份的公共头 + 打标尾巴」，两遍共享
-    9889 字符（5364 token）前缀：第一遍建好的缓存被第二遍第 1 批直接命中（v1 时公共前缀 0 字符）。
+    9889 字符（5364 token）前缀：第一遍建好的缓存被第二遍的第一次请求直接命中（v1 时公共前缀 0 字符）。
     第二遍的提示词与 ``rewrite-v7`` **一个字都没变**。
     越界动作（例如 ``frobnicate``）按 ``keep`` 处理并记一条可见降级（不静默）。
     ``--only`` / ``--retry-failed`` / ``--from-signals`` 与 ``--plan-first`` 同时给时，**旧产物里已有
@@ -171,7 +170,6 @@ __all__ = [
     "MODES",
     "DEFAULT_MODE",
     "STRICT_NOT_IMPLEMENTED",
-    "DEFAULT_MAX_CHARS_PER_BATCH",
     "RERUN_REASONS",
     "COMPRESS_SCOPE",
     "COMPRESS_REASONS",
@@ -214,10 +212,7 @@ UNIMPLEMENTED_ACTIONS: tuple[str, ...] = ()
 MODES = ("free", "strict")
 DEFAULT_MODE = "free"
 
-#: 合并请求的粒度（省 token 与「单次请求别太大」之间的折中）：25 段 → 4 次请求
-DEFAULT_MAX_CHARS_PER_BATCH = 1100
-
-#: 逐段循环（``--per-paragraph``）的并发上限（与分批模式的 4 一致；串行 = 1）
+#: 逐段循环的并发上限（``--concurrency``；1 = 串行）
 DEFAULT_CONCURRENCY = 4
 #: 逐段循环里「校验没通过 → 带反馈重试」的次数上限（0 = 只试一次）
 DEFAULT_VALIDATION_RETRIES = 2
@@ -400,14 +395,14 @@ class RewriteOutcome:
     fidelity: dict[str, Any] = field(default_factory=dict)
     rewritten_markdown: str = ""
     degraded: list[str] = field(default_factory=list)
-    #: 模型批次调用失败：[{"batch","paragraphs","error"}]（这些段保持原文、没被改写）
+    #: 模型调用失败：[{"batch","paragraphs","error"}]（这些段保持原文、没被改写；``batch`` 是请求标签）
     model_errors: list[dict[str, Any]] = field(default_factory=list)
     #: 模型没给出决策的段 id（同样是被迫保持原文，不是主动 keep）
     unplanned_paragraphs: list[str] = field(default_factory=list)
     model: str | None = None
     prompt_version: str = REWRITE_PROMPT_VERSION
-    #: 调度方式（rewrite-v7）：batch = 合并请求；per-paragraph = 一段一请求（可带校验重试）
-    planning_mode: str = "batch"
+    #: 调度方式（rewrite-v7）：per-paragraph = 一段一请求（可带校验重试）；conversation = 逐段对话
+    planning_mode: str = "per-paragraph"
     concurrency: int = 4
     validation_retries: int = 0
     usage: dict[str, Any] = field(default_factory=dict)
@@ -505,7 +500,7 @@ def _apply_plan_fields(
 
 @dataclass
 class PlanItem:
-    """一批段落里的一段：决策 + 该段要不要真的改写。"""
+    """一次请求里的这一段：决策 + 该段要不要真的改写。"""
 
     paragraph: dict[str, Any]
     decision: Decision
@@ -518,7 +513,7 @@ class PlanItem:
 
 @dataclass
 class BatchPlan:
-    """一批段落的模型产出（parse 后、尚未拼装成改写稿）。"""
+    """一次请求的模型产出（parse 后、尚未拼装成改写稿）。"""
 
     start: int
     end: int
@@ -527,18 +522,18 @@ class BatchPlan:
     usage: dict[str, Any] = field(default_factory=dict)
     model: str | None = None
     error: str | None = None
-    #: 这一批覆盖的段 id（调用失败时用来点名「哪几段没被改写」）
+    #: 这次请求覆盖的段 id（调用失败时用来点名「哪几段没被改写」）
     paragraphs: list[str] = field(default_factory=list)
-    #: 这一批里模型没给出决策的段 id
+    #: 这次请求里模型没给出决策的段 id
     unplanned: list[str] = field(default_factory=list)
-    #: 这一批的逐次尝试账（工具层统一信封里的 ``attempts``，落 ``meta.batch_usage[].attempts``）
+    #: 这次请求的逐次尝试账（工具层统一信封里的 ``attempts``，落 ``meta.batch_usage[].attempts``）
     attempts: list[dict[str, Any]] = field(default_factory=list)
-    #: 这一批的汇总账（``{tool, requests, retries, codes}``；整批都没发出去时是空字典）
+    #: 这次请求的汇总账（``{tool, requests, retries, codes}``；请求都没发出去时是空字典）
     account: dict[str, Any] = field(default_factory=dict)
 
     @property
     def batch_label(self) -> str:
-        """人读的批次名：``第 1–6 段``。"""
+        """人读的请求标签：``第 3–3 段``（逐段模式下 start == end）。"""
         return f"第 {self.start}–{self.end} 段"
 
 
@@ -571,7 +566,7 @@ def _clean_rewrite(text: Any) -> str:
 
 
 def _normalize_plan_items(raw: Any) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
-    """把一批模型输出整理成 ``(条目, {段 id: 问题清单})``（只做类型整理，越界动作与缺段留给上层记账）。
+    """把一次请求的模型输出整理成 ``(条目, {段 id: 问题清单})``（只做类型整理，越界动作与缺段留给上层记账）。
 
     ⚠ **模型输出不经 JSON Schema 校验**（``ar.tools`` 的 schema 只校验调用方入参）：
     这里挑哪些键、落下哪些键就是最终结果，漏掉一个键等于**静默丢弃**。
@@ -941,11 +936,11 @@ def _parse_batch(
     *,
     extract_json_object: Any,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """解析一批输出 → 归一化条目 + 问题清单（多余段 id / 重复段 id / 形状读不通都点名）。
+    """解析一次请求的输出 → 归一化条目 + 问题清单（多余段 id / 重复段 id / 形状读不通都点名）。
 
     问题清单里的形状问题来自 :func:`_normalize_plan_items` 的第二个返回值（``why`` /
     ``why.profile`` / ``fact_declarations`` 漏键或类型不对）；**被丢掉的那些条目**
-    （不属于这一批 / 重复返回）不再为它们报形状问题——它们本来就没进产物。
+    （不属于这次请求 / 重复返回）不再为它们报形状问题——它们本来就没进产物。
     """
     issues: list[str] = []
     try:
@@ -989,28 +984,11 @@ def _parse_batch(
         shown = "、".join(out_of_batch[:6]) + ("…" if len(out_of_batch) > 6 else "")
         issues.insert(
             0,
-            f"第 {start}–{end} 段：模型返回了不属于这一批的段 id {shown}"
+            f"第 {start}–{end} 段：模型返回了不属于这次请求的段 id {shown}"
             f"（共 {len(out_of_batch)} 个），已忽略",
         )
     return kept, issues
 
-
-# ------------------------------------------------------------------ 合并请求 --
-def _batch_ranges(paragraphs: list[dict[str, Any]], max_chars_per_batch: int) -> list[list[int]]:
-    """把段落按字符数切成若干批（返回每批的下标区间，段序不变、不跨批重排）。"""
-    batches: list[list[int]] = []
-    current: list[int] = []
-    size = 0
-    for index, paragraph in enumerate(paragraphs):
-        length = len(str(paragraph.get("text") or ""))
-        if current and size + length > max_chars_per_batch:
-            batches.append(current)
-            current, size = [], 0
-        current.append(index)
-        size += length
-    if current:
-        batches.append(current)
-    return batches
 
 
 def _empty_self_rating_note(reader: str, profile: dict[str, Any]) -> str:
@@ -1130,13 +1108,13 @@ def _format_concept_block(source_id: str, inventory: dict[str, Any] | None) -> s
 
 
 def _merge_accounts(accounts: list[dict[str, Any]]) -> dict[str, Any]:
-    """把逐批的汇总账合成**整次改写**的一条（形状与 ``ar.llm.retry_account`` 逐字一致）。
+    """把逐次请求的汇总账合成**整次改写**的一条（形状与 ``ar.llm.retry_account`` 逐字一致）。
 
-    ``requests`` = 全部批次的尝试总数、``retries`` = 全部批次的**重试**总数
-    （每批的第一次尝试不算重试）、``codes`` = 失败过的码去重保序。
-    单批时与 ``ar.llm.retry_account`` 的结果完全相同（``requests = len(attempts)``、
-    ``retries = len(attempts) - 1``）；多批时直接对它取 ``len - 1`` 会把「第一批的首次尝试」
-    也算成重试，所以这里逐批累加。
+    ``requests`` = 全部请求的尝试总数、``retries`` = 全部请求的**重试**总数
+    （每个请求的第一次尝试不算重试）、``codes`` = 失败过的码去重保序。
+    只有一个请求时与 ``ar.llm.retry_account`` 的结果完全相同（``requests = len(attempts)``、
+    ``retries = len(attempts) - 1``）；多个请求时直接对它取 ``len - 1`` 会把「第一个请求的首次尝试」
+    也算成重试，所以这里逐次累加。
     """
     codes: list[str] = []
     requests = 0
@@ -1148,123 +1126,6 @@ def _merge_accounts(accounts: list[dict[str, Any]]) -> dict[str, Any]:
             if str(code) not in codes:
                 codes.append(str(code))
     return {"tool": tools.REWRITE_BATCH_SPEC.name, "requests": requests, "retries": retries, "codes": codes}
-
-
-def _plan_one_batch(
-    client: ChatClient,
-    ranges: list[int],
-    paragraphs: list[dict[str, Any]],
-    context: dict[str, Any],
-) -> BatchPlan:
-    """一次请求吃一批段落（经工具层 ``rewrite_batch``：拼提示词 / 调模型 / 解析都在那边）。"""
-    start, end = ranges[0] + 1, ranges[-1] + 1
-    batch = [paragraphs[index] for index in ranges]
-    plan = BatchPlan(start=start, end=end, paragraphs=[str(p.get("id")) for p in batch])
-    params = {
-        # 工具入参是契约形态的段落表（只要 id 与 text）：source.meta.json 的段还带 index / text_hash
-        "paragraphs": [{"id": str(p.get("id")), "text": str(p.get("text") or "")} for p in batch],
-        "start": start,
-        "end": end,
-        "profile_block": context["profile_block"],
-        "concept_block": context["concept_block"],
-        "background_sketch": context.get("background_block") or "",
-        # 配图候选素描（rewrite-v4 起进固定块，rewrite-v5 沿旧）：空串时那一格零字符插入（空块 == 缺省）
-        "illustration_block": context.get("illustration_block") or "",
-        # 事实锚口径（rewrite-v5 的固定块，§14.1）：逐字稳定，同一读者重跑必得同一段文案
-        "fact_anchor_policy": normalize_fact_anchor_policy(context.get("fact_anchor_policy")),
-        # 全文（rewrite-v7）：同一材料的所有批 / 所有段共享，进「按材料变」的那一段
-        "full_text_block": context.get("full_text_block") or "",
-        # 第一遍的计划块（plan-v2）：同一材料的所有批共享；没开 --plan-first 时是空串（零字符插入）
-        "plan_block": context.get("plan_block") or "",
-        # 提示词里「材料：《{source_id}》，共 {total} 段」那一行：不传会退化成空材料名，逐字不等价
-        "source_id": str(context.get("source_id") or ""),
-        "total": int(context.get("total") or end),
-    }
-    try:
-        run = tools.run_tool(tools.REWRITE_BATCH_SPEC.name, params, client=client)
-    except Exception as exc:  # noqa: BLE001 - 调用失败要变成可见降级，不能让整篇崩掉
-        plan.error = f"第 {start}–{end} 段：模型调用失败（{type(exc).__name__}）：{exc}"
-        plan.degraded.append(plan.error)
-        plan.items = [
-            _finalize_items(paragraph, None, degraded=plan.degraded, unplanned=plan.unplanned)
-            for paragraph in batch
-        ]
-        return plan
-
-    plan.attempts = run.attempt_records
-    plan.account = run.account()
-    plan.model = run.model
-    plan.usage = dict(run.usage or {})
-    if not run.ok:
-        # 面向用户的失败文案统一走 ``ar.llm.failure_message``：带尝试次数与末次错误码
-        message = run.failure_message()
-        if run.model_replied:
-            # 模型答了、但输出不成结构：与迁移前同口径——**不算批次失败**（不进 model_errors），
-            # 只记可见降级；这些段因为拿不到决策，会走「模型没有给出这段的决策」那条路
-            plan.degraded.append(f"第 {start}–{end} 段：{message}")
-        else:
-            plan.error = f"第 {start}–{end} 段：{message}"
-            plan.degraded.append(plan.error)
-        plan.items = [
-            _finalize_items(paragraph, None, degraded=plan.degraded, unplanned=plan.unplanned)
-            for paragraph in batch
-        ]
-        return plan
-
-    plan.degraded.extend(run.degraded)
-    items = run.data.get("decisions") if isinstance(run.data, dict) else []
-    by_id = {item["paragraph"]: item for item in items if isinstance(item, dict)}
-    plan.items = [
-        _finalize_items(paragraph, by_id.get(str(paragraph.get("id"))), degraded=plan.degraded, unplanned=plan.unplanned)
-        for paragraph in batch
-    ]
-    return plan
-
-
-def _plan_batches_parallel(
-    client: ChatClient,
-    ranges: list[list[int]],
-    paragraphs: list[dict[str, Any]],
-    context: dict[str, Any],
-) -> list[BatchPlan]:
-    """并发发完这些请求（各批互相独立，结果按下标对回原序），并发上限 4。"""
-    cores = max(1, min(len(ranges), 4))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=cores) as pool:
-        futures = [
-            pool.submit(_plan_one_batch, client, batch_ranges, paragraphs, context) for batch_ranges in ranges
-        ]
-        return [future.result() for future in futures]
-
-
-def _plan_batches_warmup(
-    client: ChatClient,
-    ranges: list[list[int]],
-    paragraphs: list[dict[str, Any]],
-    context: dict[str, Any],
-) -> list[BatchPlan]:
-    """**先跑完第 1 批（预热前缀），再并发跑其余批次**（顺序 = 段序，结果按下标对回）。
-
-    为什么：提示词前缀缓存（prompt caching）按「从头逐字相同的部分」命中，而缓存构建要几秒。
-    6 批同时首发时谁都吃不到刚建好的缓存（全部按未命中计费）；先让第 1 批把固定前缀
-    （画像 + 概念清单 + JSON 示例 + 规则，约 2007 字符）在模型侧建起来，后面的批次才可能命中。
-
-    **第 1 批也丢进工作线程跑**（`.result()` 等它结束再发其余批次）：预热批曾走
-    「调用线程里直接调」的老路，而 ``_plan_one_batch`` → ``tools.run_tool`` → ``ar.llm.call``
-    最终是 ``asyncio.run``，在已有运行中事件循环的调用方（async 调用方 / 将来的 HTTP 路由）里
-    立刻抛 ``RuntimeError: asyncio.run() cannot be called from a running event loop``，
-    全篇降级。工作线程里没有运行中的事件循环，CLI 与 async 调用方因此走同一条路。
-
-    第 1 批失败**不影响**其余批次：``_plan_one_batch`` 把调用失败变成带 ``error`` 的可见降级
-    （该批段落按 keep 处理并进 ``meta.model_errors``），其余批次照常发。
-    """
-    if not ranges:
-        return []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(_plan_one_batch, client, ranges[0], paragraphs, context).result()
-    rest = ranges[1:]
-    if not rest:
-        return [first]
-    return [first, *_plan_batches_parallel(client, rest, paragraphs, context)]
 
 
 # ----------------------------------------------- 两遍式改写的第一遍（plan-v2） --
@@ -1499,9 +1360,9 @@ def plan_actions(
     **两遍共享同一段前缀**（``plan-v2``，2026-10-31）：第一遍的提示词是「改写那份的公共头
     （画像 / 背景 / 事实锚口径 / JSON 示例 / 规则 / 材料行 / 概念 / 配图 / 全文）+ 打标尾巴」，
     system 也直接用 ``REWRITE_SYSTEM_PROMPT`` ⇒ 两遍的公共前缀 = 9889 字符（5364 token），
-    第一遍建好的缓存能被第二遍第 1 批直接命中。``plan-v1`` 时两遍的公共前缀是 **0 字符**
+    第一遍建好的缓存能被第二遍的第一次请求直接命中。``plan-v1`` 时两遍的公共前缀是 **0 字符**
     （system 不同、user 首字符就分岔），打标的钱全价——这条 2026-10-19 的复核结论是按 v1 说的，
-    已按 v2 作废。第二遍自己的批之间照旧命中（前缀里还有「计划」块）。
+    已按 v2 作废。第二遍自己的各次请求之间照旧命中（前缀里还有「计划」块）。
     """
     paragraphs = [p for p in (source_doc.get("paragraphs") or []) if isinstance(p, dict) and p.get("id")]
     if not paragraphs:
@@ -1518,7 +1379,7 @@ def plan_actions(
         # 配图候选（与 rewrite 同一个块）：没有候选时是空串，模板那一格一个字符都不出现
         "illustration_block": format_illustration_block(inventory),
         # 全文与事实锚口径（plan-v2）：这两格在**两遍共用的前缀**里，第一遍建好的缓存才能被
-        # 第二遍第 1 批命中——拼法与 rewrite 那条路径**逐字同一套**（format_paragraph_block +
+        # 第二遍的第一次请求命中——拼法与 rewrite 那条路径**逐字同一套**（format_paragraph_block +
         # normalize_fact_anchor_policy），否则前缀就从这里分岔、缓存一个 token 都吃不到
         "full_text_block": format_paragraph_block(paragraphs),
         "fact_anchor_policy": normalize_fact_anchor_policy(fact_anchor_policy),
@@ -1538,7 +1399,7 @@ def plan_actions(
     degraded: list[str] = []
     try:
         run = tools.run_tool(tools.PLAN_ACTIONS_SPEC.name, params, client=client)
-    except Exception as exc:  # noqa: BLE001 - 与逐批改写同一条降级路径：不能让整篇崩掉
+    except Exception as exc:  # noqa: BLE001 - 与逐段改写同一条降级路径：不能让整篇崩掉
         degraded.append(
             f"第一遍打标调用失败（{type(exc).__name__}）：{exc}；第二遍不带计划照常改写"
         )
@@ -1639,7 +1500,7 @@ def _plan_one_paragraph(
 ) -> BatchPlan:
     """逐段循环的一次「一段」：发请求 → 解析 → 硬校验 → 不过就带反馈重试（次数有上限）。
 
-    与分批模式共用同一份提示词（rewrite-v7）、同一套工具契约与解析；
+    与独立逐段共用同一份提示词（rewrite-v7）、同一套工具契约与解析；
     区别只在「一次只问一段」与「校验不过会回灌具体差异再问」。
     """
     paragraph = paragraphs[index]
@@ -1672,7 +1533,7 @@ def _plan_one_paragraph(
         }
         try:
             run = tools.run_tool(tools.REWRITE_BATCH_SPEC.name, params, client=client)
-        except Exception as exc:  # noqa: BLE001 - 与分批模式同一条降级路径
+        except Exception as exc:  # noqa: BLE001 - 与独立逐段同一条降级路径
             plan.error = f"第 {start}–{end} 段：模型调用失败（{type(exc).__name__}）：{exc}"
             plan.degraded.append(plan.error)
             plan.items = [_finalize_items(paragraph, None, degraded=plan.degraded, unplanned=plan.unplanned)]
@@ -2082,7 +1943,7 @@ def _plan_paragraphs(
     """逐段循环的调度：concurrency<=1 串行、否则固定上限的并发（结果按下标对回）。
 
     串行也走**工作线程**（max_workers=1）：调用链最终是 ``llm.call`` → ``asyncio.run``，
-    在已有运行中事件循环的调用方里就地调用会抛 ``RuntimeError``（与 ``_plan_batches_warmup`` 同一条纪律）。
+    在已有运行中事件循环的调用方里就地调用会抛 ``RuntimeError``（与 ``_plan_conversation`` 同一条纪律）。
     """
     if not indices:
         return []
@@ -2114,11 +1975,9 @@ def planDecisions(
     *,
     source_id: str = "",
     reader: str = "",
-    max_chars_per_batch: int = DEFAULT_MAX_CHARS_PER_BATCH,
     background_block: str = "",
     fact_anchor_policy: str = DEFAULT_FACT_ANCHOR_POLICY,
     targets: set[str] | None = None,
-    per_paragraph: bool = False,
     concurrency: int = DEFAULT_CONCURRENCY,
     validation_retries: int = DEFAULT_VALIDATION_RETRIES,
     conversation: bool = False,
@@ -2129,26 +1988,26 @@ def planDecisions(
     """逐段决策：``(decisions, degraded, meta)``。
 
     ``decisions`` **每段一条**（缺的补 keep + 可见降级）；``meta`` 里带 ``usage`` / 请求次数 /
-    模型名 / 提示词版本，供回归基线与 token 结算，另有 ``model_errors``（批次失败：
-    批次名 / 受影响段 id / 错误）、``unplanned_paragraphs``（模型没给决策的段）与
+    模型名 / 提示词版本，供回归基线与 token 结算，另有 ``model_errors``（模型调用失败：
+    请求标签 / 受影响段 id / 错误）、``unplanned_paragraphs``（模型没给决策的段）与
     ``rewrite_incomplete``——这三样是「有段落没被改写」的机器可读证据（CLI 据此以退出码 6 结束）。
 
     ``fact_anchor_policy`` 是**本读者生效的事实锚口径**（§14.1）：它既进提示词的「事实锚口径」
     固定块（``rewrite-v5``，模型据此决定能不能丢举例数据），也由 ``run_rewrite`` 记进产物 ``meta``；
     每段的申报（``Decision.fact_declarations``）照旧逐段收。
 
-    ``targets`` 非空时只做**局部重跑**（§6.2）：批次仍按**全篇下标空间**切（``start`` / ``end`` 仍是
-    全篇序号、``total`` 仍是全篇段数），每批再与目标段取交集，**空交集不调模型**；
+    ``targets`` 非空时只做**局部重跑**（§6.2）：只对目标段发请求（``start`` / ``end`` 仍是
+    全篇序号、``total`` 仍是全篇段数），非目标段**一次都不调模型**；
     ``decisions`` 因此只覆盖目标段（上层用 :func:`merge_artifacts` 合进既有产物）。
 
-    ``per_paragraph=True``（``rewrite-v7`` 新增，逐段循环）：每段单独一次请求，
-    提示词与分批模式相同（全文在固定上下文里），校验不过时把具体差异回灌到 user 末尾重试
+    **逐段循环是唯一路线**（``rewrite-v7``；分批跑法已于 2026-11-06 彻底删除）：每段单独一次请求，
+    全文就在固定上下文里，校验不过时把具体差异回灌到 user 末尾重试
     （``validation_retries`` 次上限）；``concurrency<=1`` 串行、否则并发上限
-    ``concurrency``（默认 4）。这一模式只改「怎么调度 / 怎么校验」，产物结构与分批模式一致：
-    ``batch_usage`` 每段一条、``usage.requests`` 仍是发出的请求批数（此时 = 段数）。
+    ``concurrency``（默认 4）。产物里 ``batch_usage`` 每段一条（键名照旧）、
+    ``usage.requests`` = 发出的请求条数（逐段模式下 = 段数）。
 
-    ``conversation=True``（与 ``per_paragraph`` 同时用，2026-10-18）：**同一条对话**里累积
-    原文与已改内容——第一轮的 user 消息与分批模式逐字相同（v7 全文 / 规则），之后每轮把上一轮的
+    ``conversation=True``（2026-10-18）：**同一条对话**里累积原文与已改内容——
+    第一轮的 user 消息与独立逐段逐字相同（v7 全文 / 规则），之后每轮把上一轮的
     assistant 决策与当前段指令追加进 ``messages``；校验差异也追加成新的 user 消息。
     始终串行（``concurrency`` 被强制为 1）。产物结构不变，``meta.planning_mode`` 记为 ``conversation``。
     ``conversation_digest=True``（只与 ``conversation`` 同用）把「上一轮的 assistant 消息」从整段 JSON
@@ -2158,17 +2017,18 @@ def planDecisions(
     改成回填「原文→改写 diff」（见 :func:`_diff_turn`）：原文全文本来就在固定前缀里，模型只要看见
     「改了什么」就够。关着时 transcript 与现状逐字一致，开了才在 ``meta`` 追加 ``conversation_diff: true``。
 
-    ``plan_block``（``plan-v2``，两遍式的第一遍计划）进**三条路径共用的固定上下文**：
-    三条路径的提示词里它都排在全文块之后、本次段号之前，空串时零字符插入
+    ``plan_block``（``plan-v2``，两遍式的第一遍计划）进**两条路径共用的固定上下文**：
+    两条路径的提示词里它都排在全文块之后、本次段号之前，空串时零字符插入
     ——所以没开 ``--plan-first`` 时提示词逐字不变。
 
     ``usage`` 的 3 个旧字段（``prompt_tokens`` / ``completion_tokens`` / ``total_tokens``）口径不变，
     追加 ``cached_tokens``（前缀缓存命中的 prompt token 合计，网关没上报时为 ``null``）；
-    ``meta.batch_usage`` 给逐批明细，用来判断预热是否真的生效。
+    ``meta.batch_usage`` 给逐次请求的明细（键名照旧），用来判断前缀缓存到底有没有生效。
 
-    ⚠ ``usage.requests`` 是**批数**（既有字段语义，不改）；**真实 HTTP 次数**（含重试）在
+    ⚠ ``usage.requests`` 是**本次发出的请求条数**（逐段模式下 = 段数；逐段对话带校验重试时
+    仍按「每段一次首发」记）；**真实 HTTP 次数**（含每次重试）在
     ``meta.retry_account.requests`` 里，两者最多差 6 倍（默认 5 次重试）——命令行两个都打（见
-    ``_usage_summary``），别把批数当请求数读。
+    ``_usage_summary``）。
     """
     paragraphs = [p for p in (source_doc.get("paragraphs") or []) if isinstance(p, dict) and p.get("id")]
     if not paragraphs:
@@ -2187,23 +2047,20 @@ def planDecisions(
         "illustration_block": format_illustration_block(inventory),
         # 事实锚口径（rewrite-v5 的固定块）：逐字稳定，同一读者重跑必得逐字相同的提示词
         "fact_anchor_policy": normalize_fact_anchor_policy(fact_anchor_policy),
-        # 全文（rewrite-v7）：同一材料的所有批共享；拼法与批内段落同一套（[pNNN] 正文）
+        # 全文（rewrite-v7）：同一材料的所有段共享；拼法与段内正文同一套（[pNNN] 正文）
         "full_text_block": format_paragraph_block(paragraphs),
-        # 第一遍的计划块（plan-v2）：三条调度路径共用；没开 --plan-first 时是空串（零字符插入）
+        # 第一遍的计划块（plan-v2）：两条调度路径共用；没开 --plan-first 时是空串（零字符插入）
         "plan_block": plan_block or "",
     }
-    ranges = _batch_ranges(paragraphs, max(1, int(max_chars_per_batch)))
+    indices = list(range(len(paragraphs)))
     if targets is not None:
-        # 局部重跑（§6.2）：批次在全篇下标空间切好后与目标段**取交集**，空交集整批不发请求。
-        # ``start`` / ``end`` 仍然是全篇序号（交集的首末下标），``total`` 仍是全篇段数——
-        # 段号不重编，产物里的「第 N–M 段」永远能在全篇里对上。
+        # 局部重跑（§6.2）：只留目标段的下标，非目标段**一次请求都不发**。
+        # ``start`` / ``end`` 仍然是全篇序号（= 下标 + 1），``total`` 仍是全篇段数——
+        # 段号不重编，产物里的「第 N–N 段」永远能在全篇里对上。
         wanted = {str(item) for item in targets}
-        ranges = [
-            [index for index in batch if str(paragraphs[index].get("id")) in wanted] for batch in ranges
+        indices = [
+            index for index in indices if str(paragraphs[index].get("id")) in wanted
         ]
-        ranges = [batch for batch in ranges if batch]
-    if conversation and not per_paragraph:
-        raise InputError("逐段对话（conversation）只能与逐段模式（per_paragraph）一起用")
     if conversation_digest and not conversation:
         # 摘要只改「逐段对话里塞回上下文的东西」：没有对话就没有 transcript 可瘦身（不静默忽略）
         raise InputError("对话上下文瘦身（conversation_digest）只能与逐段对话（conversation）一起用")
@@ -2215,16 +2072,15 @@ def planDecisions(
         raise InputError(
             "对话 diff 回填（conversation_diff）与对话上下文瘦身（conversation_digest）两者只能选一个"
         )
+    policy_name = normalize_fact_anchor_policy(fact_anchor_policy)
     if conversation:
         # 逐段对话：同一条 messages 里累积原文与已改内容，必须串行；整个循环放工作线程
         # （llm.call 是 asyncio.run，不能在已有事件循环的线程里就地调用）
-        policy_name = normalize_fact_anchor_policy(fact_anchor_policy)
-        conversation_indices = [index for batch in ranges for index in batch]
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             plans = pool.submit(
                 _plan_conversation,
                 client,
-                conversation_indices,
+                indices,
                 paragraphs,
                 context,
                 policy=policy_name,
@@ -2232,22 +2088,18 @@ def planDecisions(
                 digest=bool(conversation_digest),
                 diff=bool(conversation_diff),
             ).result()
-    elif per_paragraph:
-        # 逐段循环：批次下标展开成「一段一批」，并发度由调用方定（1 = 串行）
-        policy_name = normalize_fact_anchor_policy(fact_anchor_policy)
+    else:
+        # 独立逐段：一段一请求，并发度由调用方定（1 = 串行）。请求都在工作线程里跑
+        # （见 ``_plan_paragraphs``），所以本函数在同步调用方与 async 调用方里行为一致。
         plans = _plan_paragraphs(
             client,
-            [index for batch in ranges for index in batch],
+            indices,
             paragraphs,
             context,
             concurrency=max(1, int(concurrency)),
             policy=policy_name,
             validation_retries=max(0, int(validation_retries)),
         )
-    else:
-        # 先跑完第 1 批做前缀预热，再并发其余批次（见 ``_plan_batches_warmup``）：
-        # 所有批次都在工作线程里跑，所以本函数在同步调用方与 async 调用方里行为一致。
-        plans = _plan_batches_warmup(client, ranges, paragraphs, context)
 
     decisions: list[Decision] = []
     degraded: list[str] = []
@@ -2286,21 +2138,21 @@ def planDecisions(
             batch_entry["cached_tokens"] = cached
         if plan.error:
             batch_entry["failed"] = True
-        # 逐批的尝试账（这一批第几次尝试失败、等了多久；失败批次也留证）
+        # 逐次的尝试账（这一次请求第几次尝试失败、等了多久；失败请求也留证）
         batch_entry["attempts"] = [dict(item) for item in plan.attempts]
         batch_usage.append(batch_entry)
         attempts.extend(dict(item) for item in plan.attempts)
         if plan.account:
             accounts.append(plan.account)
         if plan.error:
-            # 结构化的失败证据：哪一批、哪几段、什么错（只进产物，不进提示词）。
-            # error 里不再重复批次名——批次名单独放在 batch 字段里。
+            # 结构化的失败证据：哪一次请求、哪几段、什么错（只进产物，不进提示词）。
+            # error 里不再重复请求标签——它单独放在 batch 字段里（键名照旧）。
             prefix = f"{plan.batch_label}："
             error = plan.error[len(prefix):] if plan.error.startswith(prefix) else plan.error
             model_errors.append(
                 {"batch": plan.batch_label, "paragraphs": list(plan.paragraphs), "error": error}
             )
-    # 至少有一批上报过缓存命中时才写这个字段（null 与 0 分得开：null = 网关没上报）
+    # 至少有一次请求上报过缓存命中时才写这个字段（null 与 0 分得开：null = 网关没上报）
     usage["cached_tokens"] = cached_total if cached_reported else None
 
     if model_errors or unplanned:
@@ -2315,29 +2167,27 @@ def planDecisions(
     meta: dict[str, Any] = {
         "model": model,
         "prompt_version": REWRITE_PROMPT_VERSION,
-        # 调度方式（rewrite-v7）：batch = 合并请求；per-paragraph = 一段一请求；
+        # 调度方式（rewrite-v7）：per-paragraph = 一段一请求；
         # conversation = 逐段对话（同一上下文累积，强制串行）
-        "planning_mode": (
-            "conversation" if conversation else ("per-paragraph" if per_paragraph else "batch")
-        ),
-        "concurrency": 1 if conversation else (max(1, int(concurrency)) if per_paragraph else 4),
-        "validation_retries": max(0, int(validation_retries)) if per_paragraph else 0,
+        "planning_mode": "conversation" if conversation else "per-paragraph",
+        "concurrency": 1 if conversation else max(1, int(concurrency)),
+        "validation_retries": max(0, int(validation_retries)),
         # 逐段对话的上下文瘦身（--conversation-digest）：**只在开时为 true**——关着时这个键不出现，
         # 默认路径的产物一个键都不多（有测试钉住）
         **({"conversation_digest": True} if conversation_digest and conversation else {}),
         # 逐段对话的 diff 回填（--conversation-diff）：同样**只在开时为 true**，关着时键不出现
         **({"conversation_diff": True} if conversation_diff and conversation else {}),
-        # 批数 / 请求数按**实际发出的计划**数（逐段模式 = 段数；分批模式与 ranges 相同）
+        # 请求数按**实际发出的计划**数（逐段模式 = 段数）；``batch_count`` 是既有键名（语义 = 请求条数）
         "request_count": len(plans),
         "batch_count": len(plans),
         "usage": usage,
-        # 逐批（逐段模式下是逐段）的 token 与缓存命中：证明「预热 / 全文前缀到底有没有生效」的
-        # 原始证据。字段名与 ``usage`` 的 3 个旧字段一致，便于对照。
+        # 逐次请求（逐段模式下 = 每段一条）的 token 与缓存命中：证明「全文前缀到底有没有生效」的
+        # 原始证据（键名照旧）。字段名与 ``usage`` 的 3 个旧字段一致，便于对照。
         "batch_usage": batch_usage,
         "model_errors": model_errors,
         "unplanned_paragraphs": unplanned,
         "rewrite_incomplete": bool(model_errors or unplanned),
-        # 记账（追加字段）：全部批次的逐次尝试 + 一条汇总（形状与 ``ar.llm.retry_account`` 一致）
+        # 记账（追加字段）：全部请求的逐次尝试 + 一条汇总（形状与 ``ar.llm.retry_account`` 一致）
         "attempts": attempts,
         "retry_account": _merge_accounts(accounts),
     }
@@ -2448,7 +2298,7 @@ class RerunTargets:
       ``meta.unplanned_paragraphs``（上次因模型问题没被改写的段）；
     - ``from-signals``：行为信号算出来的「受影响段」（``profile.affected_paragraphs`` 反查）。
 
-    ``paragraphs`` 一律按**全篇段序**排列（批次切分、合并与 ``meta.rerun.paragraphs`` 都依赖它）；
+    ``paragraphs`` 一律按**全篇段序**排列（逐段调度、合并与 ``meta.rerun.paragraphs`` 都依赖它）；
     ``empty`` 为真时调用方只打印「没有需要重跑的段」、以 0 退出并**不写盘**。
     """
 
@@ -2913,7 +2763,7 @@ def merge_artifacts(
     # 本次给了就写本次的（run_meta 里恒有这三格），没给（在线压缩那一路）沿用旧产物。
     schedule_meta = run_meta if run_meta.get("planning_mode") else old_meta
     schedule_fields: dict[str, Any] = {
-        "planning_mode": str(schedule_meta.get("planning_mode") or "batch"),
+        "planning_mode": str(schedule_meta.get("planning_mode") or "per-paragraph"),
         "concurrency": int(schedule_meta.get("concurrency") or DEFAULT_CONCURRENCY),
         "validation_retries": int(schedule_meta.get("validation_retries") or 0),
     }
@@ -3028,26 +2878,24 @@ def merge_artifacts(
     )
 
 
-def _usage_summary(
-    usage: dict[str, Any], retry_account: dict[str, Any] | None = None, *, unit: str = "批"
-) -> str:
+def _usage_summary(usage: dict[str, Any], retry_account: dict[str, Any] | None = None) -> str:
     """人读的一行 token 账（含**真实请求数**与前缀缓存命中量；网关没上报就写「未上报」，不编造 0）。
 
     ⚠ 两个「请求数」不是一回事，命令行上必须分得开（2026-10-13 复核修复 P1b）：
 
-    - ``usage.requests`` 是**批数**（既有字段语义，一个批次一次首发的意思，不许改）；
+    - ``usage.requests`` 是**本次发出的请求条数**（逐段模式下 = 段数，既有字段语义不改）；
     - ``retry_account["requests"]`` 才是**真实 HTTP 次数**（含每次重试，默认最多 6 倍）。
-      迁移前只打了批数，重试花掉的请求在命令行上完全看不见。
+      迁移前只打了请求条数，重试花掉的请求在命令行上完全看不见。
     """
-    batches = int(usage.get("requests") or 0)
+    requests = int(usage.get("requests") or 0)
     account = retry_account if isinstance(retry_account, dict) else {}
     total = int(account.get("requests") or 0)
     retries = int(account.get("retries") or 0)
     if total > 0:
-        head = f"请求 {total} 次（{batches} {unit}；其中重试 {retries} 次）"
+        head = f"请求 {total} 次（{requests} 段；其中重试 {retries} 次）"
     else:
-        # 没有逐次记账（例如外部手工拼的 usage）：不敢把批数当请求数报，明说「不可知」
-        head = f"请求数未记账（{batches} {unit}）"
+        # 没有逐次记账（例如外部手工拼的 usage）：不敢把条数当请求数报，明说「不可知」
+        head = f"请求数未记账（{requests} 段）"
     line = (
         f"{head}；"
         f"tokens：prompt {usage.get('prompt_tokens', 0)} / completion {usage.get('completion_tokens', 0)} / "
@@ -3341,11 +3189,11 @@ def fidelity_problems(outcome: CheckOutcome) -> list[str]:
 
 
 def incomplete_reasons(outcome: CheckOutcome | RewriteOutcome) -> list[str]:
-    """把「有段落没被改写」翻成人看的明细（批次 / 受影响段 id / 错误）。"""
+    """把「有段落没被改写」翻成人看的明细（请求标签 / 受影响段 id / 错误）。"""
     lines: list[str] = []
     for item in outcome.model_errors:
         paragraphs = "、".join(str(pid) for pid in (item.get("paragraphs") or [])) or "（段 id 未知）"
-        lines.append(f"{item.get('batch') or '（批次未知）'}：{item.get('error')}；受影响段：{paragraphs}")
+        lines.append(f"{item.get('batch') or '（请求未知）'}：{item.get('error')}；受影响段：{paragraphs}")
     if outcome.unplanned_paragraphs:
         lines.append("没有拿到可用决策的段：" + "、".join(outcome.unplanned_paragraphs))
     return lines
@@ -3359,10 +3207,8 @@ def run_rewrite(
     client: ChatClient,
     *,
     mode: str = DEFAULT_MODE,
-    max_chars_per_batch: int = DEFAULT_MAX_CHARS_PER_BATCH,
     at: str | None = None,
     targets: RerunTargets | None = None,
-    per_paragraph: bool = False,
     concurrency: int = DEFAULT_CONCURRENCY,
     validation_retries: int = DEFAULT_VALIDATION_RETRIES,
     conversation: bool = False,
@@ -3373,7 +3219,7 @@ def run_rewrite(
     """``ar rewrite`` 的实现：决策 → 改写 → 写三份产物，并把降级全部记下来。
 
     ``targets`` 为 ``None``（缺省）= 今天的整篇行为，**逐字不变**；给了 :class:`RerunTargets`
-    就走局部重跑（§6.2）：批次按全篇下标空间切、每批与目标段取交集（空交集不调模型），
+    就走局部重跑（§6.2）：只对目标段发请求（非目标段一次都不调模型），
     结果由 :func:`merge_artifacts` 逐段合进既有三份产物（前置校验不过 → ``InputError``，
     **在发任何模型请求之前**就报错）。
 
@@ -3399,15 +3245,15 @@ def run_rewrite(
     # 参数合法性必须**早于任何模型请求**（含两遍式的第一遍）：先花钱再报退出码 2 是最贵的错误。
     # 这条校验原先只在 planDecisions 里，``--plan-first --conversation-digest``（缺 conversation）时
     # 第一遍打标的钱已经花掉了才报错（2026-10-19 复核修复）。
-    if conversation_digest and not (per_paragraph and conversation):
+    if conversation_digest and not conversation:
         raise InputError(
-            "对话上下文瘦身（conversation_digest）必须与逐段对话同用（per_paragraph=True 且 "
-            "conversation=True）：没有逐段对话就没有 transcript 可瘦身；本次一个请求都没发"
+            "对话上下文瘦身（conversation_digest）必须与逐段对话同用（conversation=True）："
+            "没有逐段对话就没有 transcript 可瘦身；本次一个请求都没发"
         )
-    if conversation_diff and not (per_paragraph and conversation):
+    if conversation_diff and not conversation:
         raise InputError(
-            "对话 diff 回填（conversation_diff）必须与逐段对话同用（per_paragraph=True 且 "
-            "conversation=True）：没有逐段对话就没有 transcript 可回填；本次一个请求都没发"
+            "对话 diff 回填（conversation_diff）必须与逐段对话同用（conversation=True）："
+            "没有逐段对话就没有 transcript 可回填；本次一个请求都没发"
         )
     if conversation_diff and conversation_digest:
         # 互斥：两者都决定「上一轮的 assistant 消息塞什么」，同时给就没有可信语义
@@ -3493,7 +3339,7 @@ def run_rewrite(
     # 两遍式的**第一遍**（--plan-first）：一次调用给全篇每段打动作标，**不写正文**。
     # 两遍**共用同一段前缀**（plan-v2）：第一遍 = 改写那份的公共头（REWRITE_USER_HEAD）+ 打标尾巴，
     # system 也直接用 REWRITE_SYSTEM_PROMPT ⇒ 两遍公共前缀 9889 字符 / 5364 token，
-    # 第一遍建好的缓存被第二遍第 1 批直接命中。（plan-v1 时这里写的是「公共前缀 0 字符」——
+    # 第一遍建好的缓存被第二遍的第一次请求直接命中。（plan-v1 时这里写的是「公共前缀 0 字符」——
     # 那是 v1 的事实：system 不同 + user 首字符就分岔；2026-10-19 的复核结论按 v1 记，v2 起作废。）
     # 第一遍失败不阻断：计划为空 ⇒ 那一格零字符插入。
     plan_first_enabled = bool(plan_first)
@@ -3597,11 +3443,9 @@ def run_rewrite(
         client,
         source_id=source_id,
         reader=reader,
-        max_chars_per_batch=max_chars_per_batch,
         background_block=background_block,
         fact_anchor_policy=policy.policy,
         targets=set(targets.paragraphs) if targets is not None else None,
-        per_paragraph=per_paragraph,
         concurrency=concurrency,
         validation_retries=validation_retries,
         conversation=conversation,
@@ -3756,7 +3600,7 @@ def run_rewrite(
         dict(item) for item in (plan_meta.get("model_errors") or []) if isinstance(item, dict)
     ]
     unplanned = [str(pid) for pid in (plan_meta.get("unplanned_paragraphs") or []) if str(pid).strip()]
-    # 记账（追加字段）：全部批次的逐次尝试 + 一条汇总；两份产物写的是同一份账
+    # 记账（追加字段）：全部请求的逐次尝试 + 一条汇总；两份产物写的是同一份账
     attempts = [dict(item) for item in (plan_meta.get("attempts") or []) if isinstance(item, dict)]
     retry_account_summary = plan_meta.get("retry_account")
     retry_account_summary = (
@@ -3775,7 +3619,7 @@ def run_rewrite(
         model_errors=model_errors,
         unplanned_paragraphs=unplanned,
         model=plan_meta.get("model"),
-        planning_mode=str(plan_meta.get("planning_mode") or "batch"),
+        planning_mode=str(plan_meta.get("planning_mode") or "per-paragraph"),
         concurrency=int(plan_meta.get("concurrency") or 4),
         validation_retries=int(plan_meta.get("validation_retries") or 0),
         usage=usage,
@@ -3885,9 +3729,7 @@ def run_rewrite(
     outcome.decisions_path = write_json(target / "decisions.json", decisions_payload)
     outcome.changes_path = write_json(target / "changes.json", changes_payload)
     outcome.rewritten_path = write_text(target / "rewritten.md", markdown)
-    outcome.usage_note = _usage_summary(
-        usage, retry_account_summary, unit="段" if outcome.planning_mode in ("per-paragraph", "conversation") else "批"
-    )
+    outcome.usage_note = _usage_summary(usage, retry_account_summary)
     return outcome
 
 
@@ -3937,7 +3779,7 @@ def _rerun_outcome(
         updates[pid] = ParagraphUpdate(decision=decision, change=change_by_id[pid], text=blocks[index])
     merged_degraded = list(degraded)
     if missing:
-        # 理论上到不了这里（批次按交集发、每段必有一条决策）：真到了就必须说出来，
+        # 理论上到不了这里（只对目标段发请求、每段必有一条决策）：真到了就必须说出来，
         # 不能让「这次重跑了它」的账与产物对不上
         merged_degraded.append(
             "⚠ 以下目标段没有拿到本次的决策，仍沿用既有产物：" + "、".join(missing)
@@ -3998,7 +3840,7 @@ def _rerun_outcome(
         unplanned_paragraphs=merged.unplanned,
         model=merged.decisions_meta.get("model"),
         # 调度方式与并发（rewrite-v7）：合并后的 meta 里现在有了，CLI 的「调度」/ 单位那几行才说得对
-        planning_mode=str(merged.decisions_meta.get("planning_mode") or "batch"),
+        planning_mode=str(merged.decisions_meta.get("planning_mode") or "per-paragraph"),
         concurrency=int(merged.decisions_meta.get("concurrency") or DEFAULT_CONCURRENCY),
         validation_retries=int(merged.decisions_meta.get("validation_retries") or 0),
         usage=usage,
@@ -4021,8 +3863,7 @@ def _rerun_outcome(
     outcome.changes_path = merged.paths["changes"]
     outcome.rewritten_path = merged.paths["rewritten"]
     rerun_meta = merged.decisions_meta
-    unit = "段" if str(rerun_meta.get("planning_mode") or "") in ("per-paragraph", "conversation") else "批"
-    outcome.usage_note = _usage_summary(usage, rerun_meta.get("retry_account"), unit=unit)
+    outcome.usage_note = _usage_summary(usage, rerun_meta.get("retry_account"))
     return outcome
 
 

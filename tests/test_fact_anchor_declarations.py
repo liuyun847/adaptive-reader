@@ -669,6 +669,9 @@ def test_rewrite_cli_prints_the_policy_and_the_declarations(run_cli, dirs: Simpl
     config_path = dirs.tmp / "config.json"
     config_path.write_text(json.dumps({"model": "fake", "api_key": "fake-key", "retry": {"maxRetries": 0}}), encoding="utf-8")
     declaration = _declaration(quotes=[QUOTE], note="改成转述")
+    # 逐段模式的硬校验：压缩稿要**真的更短**，除申报掉的那一条（引文）外其余锚点一个不少
+    shorter = f"马克思在 {NUMBERS[0]} 年写的《{BOOK}》里讲商品堆积；另一处是 {NUMBERS[1]} 年。"
+    assert len(shorter) < len(SOURCE_BLOCKS[0]), "压缩稿要真的更短"
 
     def handler(messages):  # noqa: ANN001
         ids = [pid for pid in ("p001", "p002") if f"[{pid}] " in messages[-1]["content"]]
@@ -680,9 +683,7 @@ def test_rewrite_cli_prints_the_policy_and_the_declarations(run_cli, dirs: Simpl
                         "action": "compress" if pid == "p001" else "keep",
                         "why": {"profile": [], "note": "假依据"},
                         "confidence": 0.6,
-                        "rewrite": f"马克思写过“{QUOTE}”，另一处是 {NUMBERS[0]} 与 {NUMBERS[1]} 年。"
-                        if pid == "p001"
-                        else "",
+                        "rewrite": shorter if pid == "p001" else "",
                         **({"fact_declarations": dict(declaration)} if pid == "p001" else {}),
                     }
                     for pid in ids
@@ -695,13 +696,11 @@ def test_rewrite_cli_prints_the_policy_and_the_declarations(run_cli, dirs: Simpl
 
     monkeypatch.setattr(cli, "_make_client", lambda config: FakeChatClient(handler=handler))
     monkeypatch.delenv("AR_API_KEY", raising=False)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（假模型按提示词里出现的目标段 id 出决策）
     code, output = run_cli(
         "rewrite",
         SOURCE_ID,
         "--reader",
         "local-default",
-        "--batch",
         "--data-dir",
         str(dirs.data),
         "--profiles-dir",

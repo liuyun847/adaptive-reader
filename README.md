@@ -5,10 +5,9 @@
 
 **2026-11-06 默认跑法换成「逐段对话 + diff 回填」**：`ar rewrite <id>` 不带任何跑法开关时，
 等价于 `--per-paragraph --conversation --conversation-diff`——同一上下文里既有原文全文、也有前文
-改动过的内容，且只以字符级 diff 回填（最省）。要旧的分批模式：**显式加 `--batch`**
-（可配 `--max-chars-per-batch`）；`--batch` 与 `--per-paragraph` / `--conversation` /
-`--conversation-digest` / `--conversation-diff` **互斥**（同给 → 退出码 2 + 点名文案）。
-显式给了开关的老命令行为不变，变的只有「什么都不传」这一种。逐项见 §2。
+改动过的内容，且只以字符级 diff 回填（最省）。**旧的「分批跑法」已在同一批改动里彻底删除**
+（`--batch` / `--max-chars-per-batch` 与库层的切批实现一起删掉，「一段一请求」是唯一路线）；
+显式 `--per-paragraph` 仍是独立逐段（不带对话）。逐项见 §2。
 **2026-10-22 补上「画像」页面入口**：阅读器页顶栏新增「画像」面板，做**概念自评**与
 **事实锚口径**两件此前只能命令行 / URL / 手改 `profile.yaml` 的事；分别写
 `POST /api/profile/rating` / `POST /api/profile/preference`，写回即刷新画像指纹。
@@ -26,7 +25,8 @@
 3. **一次性基线**：`ar baseline <id>`，单次调用吃全文、吐全篇，只写 `data/<id>/_eval/`，
    不碰三份主产物；用于和分批 / 逐段做成本与保真对照。
 4. **五版对照**（分批 / 逐段串行 / 逐段并发 / 逐段对话 / 一次性）见 §2.1.2：
-   分批墙钟与 token 都最低（2026-11-06 起要显式 `--batch` 才走它）；逐段并发用约 4 倍 prompt 换回接近的墙钟；
+   分批墙钟与 token 都最低（那一栏是 2026-10-18 的实测；`--batch` 已于 2026-11-06 删除，现在只能跑逐段路线）；
+   逐段并发用约 4 倍 prompt 换回接近的墙钟；
    逐段对话更保守（0 展开 / 1 压缩），一次性基线最便宜但 25 段只改了 1 段。
 5. **修掉一个段数 bug**：改写真身带空行会把 `rewritten.md` 切成多段（逐段模式实测踩到），
    现在并成同一段并记一条可见降级。
@@ -213,8 +213,6 @@ uv run ar analyze <source_id>                     # 调模型抽概念 → conce
 uv run ar analyze <source_id> --check-only        # 只校验已有 concepts.json，不调模型
 uv run ar rewrite <source_id> --reader local-default   # 默认跑法 = 逐段对话 + diff 回填 → decisions.json + rewritten.md + changes.json
                                                      #   （等价于 --per-paragraph --conversation --conversation-diff，2026-11-06 起）
-uv run ar rewrite <source_id> --batch             # 显式回到旧的分批模式（合并请求，粒度见 --max-chars-per-batch）
-uv run ar rewrite <source_id> --batch --max-chars-per-batch 400   # 分批 + 更细的粒度（25 段会切成更多次请求）
 uv run ar rewrite <source_id> --only p012,p014    # 局部重跑：只重跑这些段，与既有产物逐段合并
 uv run ar rewrite <source_id> --retry-failed      # 局部重跑：只重跑上次没被改写的段（meta.model_errors ∪ unplanned_paragraphs）
 uv run ar rewrite <source_id> --from-signals      # 局部重跑：只重跑行为信号算出的受影响段（读 events.jsonl，不写画像）
@@ -306,20 +304,21 @@ uv run python tools/gen_status.py --skip-web           # 跳过前端那套（�
 嵌套 `uv run` 会撞 uv 缓存目录权限，摘到的「摘要行」会变成 uv 的报错而不是测试结论。
 
 `rewrite` 的选项：`--reader`（读者 id，默认 `local-default`）、`--mode free|strict`
-（默认 `free`；`strict` 是**预留插口**，一期不实现，遇到即报错 + 退出码 3、不写任何产物）、
-`--max-chars-per-batch`（**分批的**合并粒度，默认 1100 字符：25 段合并成 4–6 次请求，省 token；
-只在 `--batch` 下生效），外加第四批的三个**互斥**重跑参数 `--only` / `--retry-failed` /
-`--from-signals`（见上表）。
+（默认 `free`；`strict` 是**预留插口**，一期不实现，遇到即报错 + 退出码 3、不写任何产物），
+外加第四批的三个**互斥**重跑参数 `--only` / `--retry-failed` /
+`--from-signals`（见上表）。旧的 `--batch` / `--max-chars-per-batch`（分批的合并粒度）
+已随分批跑法一并删除——参数不存在，写了就是退出码 2。
 
 **跑法（2026-11-06 起默认 = 逐段对话 + diff 回填）**：`ar rewrite <id>` **不带任何跑法开关**时，等价于
 `--per-paragraph --conversation --conversation-diff`——同一上下文里累积原文与已改内容，上一轮只回填
 「原文→改写」的字符级 diff（原文全文本来就在固定前缀里），**强制串行**（产物 `meta.concurrency: 1`、
-`meta.planning_mode: conversation`、`meta.conversation_diff: true`）。`--batch` 是回到旧的分批模式的
-**唯一入口**，与那四个跑法开关**互斥**（同时给 → 退出码 2 + 点名文案，不静默取其一）；
+`meta.planning_mode: conversation`、`meta.conversation_diff: true`）。**「一段一请求」是唯一路线**：
+旧的分批跑法（`--batch` / `--max-chars-per-batch` 与库层切批实现）已在 2026-11-06 彻底删除；
 **显式给了开关的老命令行为不变**，变的只有「什么都不传」这一种。
-`--per-paragraph` 切到**逐段循环**（一段一请求；`--concurrency` 默认 4、`1` = 串行；
+`--per-paragraph` 是**独立逐段**（一段一请求、不累积对话；`--concurrency` 默认 4、`1` = 串行；
 `--validation-retries` 默认 2：校验不过就把差异回灌到 user 末尾重试，次数用尽仍不过则该段
-不写模型稿、按保持原文处理并进 `unplanned`）。这些参数只在 `--per-paragraph` 下生效。
+不写模型稿、按保持原文处理并进 `unplanned`）。默认档与 `--per-paragraph` 都是逐段路线，
+所以 `--concurrency` / `--validation-retries` 在两条路上都生效（`--conversation` 强制串行）。
 `--conversation`（必须与 `--per-paragraph` 同用、强制串行）把「独立请求」换成**一条累积的对话**：
 第一轮仍是 v7 的全文 / 规则，之后每轮把上一轮的 assistant 决策与当前段指令追加进 `messages`，
 校验反馈也追加成新的 user 消息——模型能看到前面几段已经怎么改。
@@ -335,7 +334,7 @@ uv run python tools/gen_status.py --skip-web           # 跳过前端那套（�
 只占一行。关着时 transcript 与产物**逐字节不变**，开了才在产物 `meta` 追加 `conversation_diff: true`。
 `--plan-first`（2026-10-19，两遍式；2026-10-31 起提示词版本 `plan-v2`，与第二遍共享同一段前缀）先把「动作决策」单独跑一遍：
 一次调用给全篇每段打动作标（展开 / 压缩 / 保持 / 配图，**不写任何正文**），再把这份计划当**固定上下文**
-（`{plan_section}`，全文块之后、本次段号之前）进第二遍的原有模式（分批 / 逐段 / 逐段对话都行）。
+（`{plan_section}`，全文块之后、本次段号之前）进第二遍的原有模式（逐段 / 逐段对话都行）。
 不写正文时模型没有「别把原文改坏」的压力，动作决定因此更敢下手——**适合通篇偏保守、几乎全 keep 的材料**；
 代价是多一次请求（第一遍吃全篇）。与 `--only` / `--retry-failed` / `--from-signals` 同用时，
 **旧产物里已有计划**才复用（读者 / 背景指纹 / 事实锚口径三项都对得上，0 次打标请求，产物记
@@ -765,9 +764,10 @@ K-B2 vs K-Bd、X-A vs S-A、X-B2 vs S-B2）、9 对居中；最接近的是 X-B2
 四个字段口径不变，**追加** `cached_tokens`：模型侧上报的**前缀缓存命中** prompt token 合计，
 取 `prompt_tokens_details.cached_tokens` 或扁平字段 `prompt_cache_hit_tokens`（取到哪个算哪个，
 见 `src/ar/model.py::cached_tokens_of`）；网关一个都没上报时写 `null`——**`null` 与 `0` 分得开**
-（`null` = 没上报，不许编造成 0）。另有 `meta.batch_usage[]`（每批一条：`batch` / `paragraph_count` /
-`prompt_tokens` / `completion_tokens` / `total_tokens` / `cached_tokens?` / `failed?`），
-用来判断「预热到底有没有生效」：第 1 批通常是未命中，后面几批才有命中。
+（`null` = 没上报，不许编造成 0）。另有 `meta.batch_usage[]`（**每次请求一条**，逐段模式下 = 每段一条：
+`batch` / `paragraph_count` / `prompt_tokens` / `completion_tokens` / `total_tokens` / `cached_tokens?` /
+`failed?`）。**键名照旧**（分批跑法虽已删除，产物 schema 不动），`batch` 那一格现在是「第 N–N 段」
+这样的请求标签，用来看前缀缓存到底有没有在每个请求上生效。
 
 `rewrite` 的 `meta` 里另有两个由读前背景问卷决定的**追加**字段（旧键一个不改）：
 
@@ -823,7 +823,7 @@ K-B2 vs K-Bd、X-A vs S-A、X-B2 vs S-B2）、9 对居中；最接近的是 X-B2
 
 | 字段 | 含义 |
 |---|---|
-| `meta.rerun` | 本次重跑 `{at, reason, requested, paragraphs, batches, previous_generated_at}`：`reason ∈ only / retry-failed / from-signals`，`requested` 原样记 `--only` 的段列表或标志位 |
+| `meta.rerun` | 本次重跑 `{at, reason, requested, paragraphs, batches, previous_generated_at}`：`reason ∈ only / retry-failed / from-signals`，`requested` 原样记 `--only` 的段列表或标志位（`batches` 是**既有键名**，语义 = 本次发出的请求条数，逐段模式下 = 目标段数） |
 | `meta.rerun_history[]` | 每次重跑一条（**追加、不覆盖**），含该次的 `usage` / `retry_account`——本次全篇的 `usage` / `batch_usage` / `attempts` / `retry_account` 记的都是**本次重跑**的账 |
 | `fidelity` | 局部重跑后**重置为未校验**（`checked: false`、`counts: null`）：绝不许把上次的 `checked: true` 带过来，要复核就重跑 `ar check` |
 | 退出码 6 | 按**合并后**的真实状态重算：目标段的旧失败条目先清、按本次结果写回；非目标段的历史条目保留；补齐后回到 0 |
@@ -897,13 +897,13 @@ overrides: []
 落盘位置：
 
 - `concepts.json` / `decisions.json` / `changes.json` 的 `meta`：追加 `attempts` + `retry_account`；
-- `decisions.json` 的 `meta.batch_usage[]` **每条**追加该批的 `attempts`（看得出是哪一批在重试）；
+- `decisions.json` 的 `meta.batch_usage[]` **每条**追加该次请求的 `attempts`（看得出哪一次在重试）；
 - `profiles/<reader>/survey.json` 的追问 `call` 事件追加 `attempts`（那一层没有模型调用，不加 `retry_account`）；
 - `POST /api/explain` 的响应追加 `attempts`（2026-10-13 复核修复）：**成功与降级都给**，
   结构同 `meta.attempts`；没发请求时是空数组 `[]`（未配置 / 缓存命中 / 材料或段落不存在）。
   讲解不落盘，这是它的重试账唯一的出口；
-- `rewrite` 的 `meta.retry_account` 是**多批汇总**：`requests` = 全部批次的总尝试数，每批首发不计重试；
-  单批时与 `llm.retry_account` 逐字一致。
+- `rewrite` 的 `meta.retry_account` 是**多次请求的汇总**：`requests` = 全部请求的总尝试数，
+  每次请求的首发不计重试；只有一个请求时与 `llm.retry_account` 逐字一致。
 
 **两个「请求数」不是一回事**（`ar rewrite` 的产物里两个都有，容易读错）：
 
@@ -979,15 +979,17 @@ overrides: []
 
 ### 逐段决策与改写（M3）
 
-- `src/ar/rewrite.py::planDecisions()`：**库层缺省**（= CLI 的 `--batch`；2026-11-06 起 CLI 不带开关时
-  走的是逐段对话 + diff 回填，见 §2）把 25 段按 `--max-chars-per-batch`（默认 1100 字符）
-  合并成 4–6 批，**先串行跑第 1 批（预热提示词前缀）、再并发跑其余批次（上限 4）**，返回的
-  `decisions` 仍然**每段一条**。第 1 批失败按既有降级路径处理（该批退回原文并记
-  `meta.model_errors`），不影响其余批次；逐批 token 与缓存命中记在 `meta.batch_usage[]`。
-- `--per-paragraph`（`rewrite-v7`）：每段单独一次请求，提示词与分批模式相同（全文在固定上下文里），
+- `src/ar/rewrite.py::planDecisions()`：**一段一请求**（分批跑法已于 2026-11-06 删除，库层不再有切批
+  与「第 1 批预热」那条路），返回的 `decisions` **每段一条**；某次请求失败按既有降级路径处理
+  （该段退回原文并记 `meta.model_errors`），不影响其余段；逐次 token 与缓存命中记在
+  `meta.batch_usage[]`（键名照旧）。CLI 不带开关时走的是逐段对话 + diff 回填，带 `--per-paragraph`
+  则是独立逐段（见 §2）。
+- 逐段循环（`rewrite-v7`，**唯一**路线）：每段单独一次请求（提示词每次都带全文块＝固定上下文），
   先做硬校验（决策存在 / 动作合法 / 压缩更短、展开更长 / 句末标点 / 事实锚按读者口径比对），
   不过就带具体差异重试；`meta.planning_mode` / `concurrency` / `validation_retries` 记录调度口径，
-  `meta.batch_usage[]` 每段一条。次数用尽仍不过的段不写模型稿（保持原文 + `unplanned`，退出码 6）。
+  `meta.batch_usage[]` 每段一条（键名照旧）。次数用尽仍不过的段不写模型稿（保持原文 + `unplanned`，退出码 6）。
+  CLI 的 `--per-paragraph` 只是「独立逐段（不带对话）」这个组合的显式开关；库层的 `per_paragraph`
+  参数已随分批跑法一起删掉。
 - **四个动作全部实现**（第四批起）：`expand`（展开）/ `compress`（压缩）/ `keep`（保持）/
   `illustrate`（配图）。**截断判据是两条反向的**：`expand` 求「比原文**长** + 句末标点收尾」，
   `compress` 求「比原文**短** + 句末标点收尾」；逐段保真的跳过名单 = `TEXT_ACTIONS`
@@ -1004,12 +1006,13 @@ overrides: []
   `figure_error` 点名违规项 + `meta.degraded`；图源码里出现原文没有的数字 / 引文 / 书名号**不阻断**，
   只记一条降级（图内数字不参与事实锚，§1 第 3 条）。
 - **降级全部可见**：缺某段的决策 → 补一条 `keep` + `confidence: 0` + 降级说明；
-  模型调用失败 → 整批按 `keep` 并把失败原因写进产物；「展开」却没变长、「压缩」却没变短，
+  某次模型调用失败 → 那一段按 `keep` 并把失败原因写进产物；「展开」却没变长、「压缩」却没变短，
   或没以句末标点收尾（疑似截断）→ 记进 `meta.degraded` 并点名段 id。
-- **有段落没被改写 ≠ 成功**（退出码 6）：批次调用失败或模型没给决策时，那些段落退回原文
+- **有段落没被改写 ≠ 成功**（退出码 6）：模型调用失败或模型没给决策时，那些段落退回原文
   ——事实锚只能证明「没改坏」，证明不了「真的改写了」。这类情况 `rewrite` 打印
-  `✗ 有段落因模型问题未被改写` 并列出**失败批次与受影响段 id**，以退出码 **6** 结束；
-  产物里留机器可读证据：`meta.model_errors[{batch,paragraphs,error}]`、
+  `✗ 有段落因模型问题未被改写` 并列出**失败的请求（第 N–N 段）与受影响段 id**，以退出码 **6** 结束；
+  产物里留机器可读证据：`meta.model_errors[{batch,paragraphs,error}]`（`batch` 是既有键名，
+  现在是「第 N–N 段」这样的请求标签）、
   `meta.unplanned_paragraphs[]`、`meta.rewrite_incomplete: true`，`meta.degraded` 里也有一条汇总。
   承接这份产物的 `ar check` 以**同一个码 6** 结束（见下）。
   **第四批起不必整篇重跑**：`ar rewrite <id> --retry-failed` 只重跑这些段并与既有产物合并，
@@ -1049,7 +1052,8 @@ overrides: []
 - 只写 `data/<id>/_eval/`：`oneshot.json`（usage / 耗时 / 事实锚 counts / mismatches / problems /
   缺段 / finish_reason）+ `oneshot.md`（按段对齐的整篇；缺段用原文补位）；输出读不通时另留
   `oneshot.raw.txt`。**不碰** `decisions.json` / `rewritten.md` / `changes.json`。
-- 用途：给「分批 / 逐段」两条主路做成本与保真对照（2026-10-18 的实测对比见 §8 第 14 条）。
+- 用途：给「逐段（含对话）/ 一次性基线」做成本与保真对照（2026-10-18 那次五版对照里还有一栏分批，
+  那个跑法已随分批实现删除；实测对比见 §8 第 14 条）。
 
 ### 事实锚校验（M3，自由重述唯一的自动保真底线）
 
@@ -1443,10 +1447,10 @@ uv run ar routes show               # 看当前生效的链、每跳密钥来源
 | 3 | 功能尚未实现（目前只剩 `rewrite --mode strict`：严格档接口预留） |
 | 4 | 校验失败（锚点、概念清单契约、**事实锚**；含**检查器空跑**：0 比对项 / 空文档；逐条列出问题并点名段 id / 概念 id） |
 | 5 | 模型未配置或调用失败（整篇都没跑起来） |
-| 6 | **模型失败导致有段落未被改写**：批次调用失败或模型没给决策，那些段退回原文。`rewrite` 与 `check` 同码——`check` 的事实锚全对也照样报 6 |
+| 6 | **模型失败导致有段落未被改写**：模型调用失败或模型没给决策，那些段退回原文。`rewrite` 与 `check` 同码——`check` 的事实锚全对也照样报 6 |
 
 码 6 的单一口径：**「有段落没被改写」以退出码 6 暴露**，`rewrite` 与 `check` 一致。
-`rewrite` 打印 `✗ 有段落因模型问题未被改写` + 失败批次 + 受影响段 id；
+`rewrite` 打印 `✗ 有段落因模型问题未被改写` + 失败的请求（第 N–N 段）+ 受影响段 id；
 `check` 打印同样的明细（先做完事实锚比对再报 6）。重跑 `ar rewrite` 补齐后两处都回到 0
 （第四批起可以只补失败的那些段：`ar rewrite <id> --retry-failed`，退出码 6 **按合并后的真实状态重算**）。
 `degraded` 里的其它降级（空画像、缺概念清单、疑似截断、未知动作、配图失败、压缩降级）**不改变退出码**——
@@ -1657,13 +1661,13 @@ python -m pytest tests/web -q     # 前端无头用例（195 passed + 1 skipped�
 
 `tests/test_rewrite.py` / `tests/test_analyze.py` / `tests/test_model.py` 守**前缀缓存那一组改动**
 （2026-10-08）：rewrite 模板里「段号 + 本批正文在 user 末尾」（按字符位置 + 批间共享前缀长度断言）、
-concepts 模板里「材料正文在末尾」、**第 1 批串行跑完才发其余批次**（假模型记录调用顺序与并发峰值）
-+ 预热批失败不拖累其余批次、`usage.cached_tokens` 的嵌套 / 扁平字段累加与逐批明细、
+concepts 模板里「材料正文在末尾」、**一段一请求、按段序发**（假模型记录调用顺序与并发峰值）
++ 一次请求失败不拖累其余段（逐段模式没有「连坐」）、`usage.cached_tokens` 的嵌套 / 扁平字段累加与逐次明细、
 `cached_tokens_of()` 的字段解析（含 `null` 与 `0` 分得开）。
 
 `tests/test_no_silent_degradation.py` 专门守**静默降级与检查器空跑**（2026-10-05 对抗性复核
 实测出的五处缺陷，每处至少一条负向对照）：删 / 清空 `changes.json` 后 `check` 必须非零退出、
-模型整批失败时整条链必须退出码 6 且产物留 `model_errors`、0 比对项必须报「检查器空跑」、
+模型全部调用失败时整条链必须退出码 6 且产物留 `model_errors`、0 比对项必须报「检查器空跑」、
 `rewrite` 不许写 `fidelity.checked: true`、未知动作的文案必须与产物一致（不宣称标了 `deferred`）。
 
 `tests/test_survey.py` 守**读前背景问卷**（2026-10-08 第二批，`PLAN-background-survey.md` §12 的
@@ -1887,7 +1891,7 @@ Windows 上新建目录默认当前用户可写（`os.access(dir, os.W_OK)` 对 
     是模型主动保持）。二者靠 `meta.model_errors` / `meta.unplanned_paragraphs` 区分，
     不靠「展开段数」——**0 个展开段不等于失败，有 model_errors 才是**。
 11. **部分失败可以只补失败段（第四批起），但仍要人工触发**：退出码 6 的那次产物已经落盘、能读
-    （失败批次退回原文）。`ar rewrite <id> --retry-failed` 会只重跑 `meta.model_errors[].paragraphs`
+    （失败的那几段退回原文）。`ar rewrite <id> --retry-failed` 会只重跑 `meta.model_errors[].paragraphs`
     ∪ `meta.unplanned_paragraphs` 并逐段合并，退出码 6 按**合并后**的真实状态重算；
     但这个入口**不会被自动触发**——`ar check` 报了 6 之后要不要补、补几次，仍然由人决定。
     合并是**逐段 patch**：未重跑段逐字节保留，`fidelity` 一律重置为未校验（要复核得重跑 `ar check`）。

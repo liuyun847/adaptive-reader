@@ -27,9 +27,9 @@
 - ``tools``    模型工具层：六个具名工具的注册表、JSON Schema 与执行
 - ``prompts``  提示词与版本号（回归基线：产物里记录 prompt_version）
 - ``analyze``  概念清单抽取 + 契约校验（M2）；``format_illustration_block`` 供 ``rewrite`` 提示词用
-- ``rewrite``  逐段决策 + 改写（M3：库层缺省先串行预热第 1 批再并发其余批次——CLI 自 2026-11-06 起
-  不带跑法开关时改走「逐段对话 + diff 回填」，要分批得显式 ``--batch`，见 ``cli._normalize_run_mode``；
-  ``per_paragraph`` 时一段一请求，``conversation`` 时同一上下文累积；校验不过带反馈重试；四个动作都已实现；
+- ``rewrite``  逐段决策 + 改写（M3：**一段一请求是唯一路线**，分批跑法已于 2026-11-06 彻底删除；
+  CLI 不带跑法开关时走「逐段对话 + diff 回填」，要独立逐段得显式 ``--per-paragraph``，
+  见 ``cli._normalize_run_mode``；``conversation`` 时同一上下文累积；校验不过带反馈重试；四个动作都已实现；
   两遍式 ``plan_first``（``plan-v2``：第一遍只打动作标、第二遍照计划改写；两遍共享同一段前缀）与逐段对话的
   上下文瘦身 ``conversation_digest``（摘要回填替代整段 JSON）与 diff 回填 ``conversation_diff``
   （只回填原文→改写的差异；两者互斥）也在这里）；

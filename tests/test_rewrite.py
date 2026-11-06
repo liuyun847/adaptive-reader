@@ -62,18 +62,18 @@ from conftest import FakeChatClient, FakeOnceMixin  # noqa: I001 - 本目录的�
 PROMPT_PARAGRAPH_RE = re.compile(r"\[(p\d{3})\] ")
 
 
-def batch_text(prompt: str) -> str:
-    """只取「本次给你第 N–M 段」之后的那一块。
+def request_text(prompt: str) -> str:
+    """只取「本次给你第 N–N 段」之后的那一块。
 
     rewrite-v7 起提示词里还有「原文（全文）」块，那里同样有 [pNNN] 前缀；
-    假模型 / 计数用例必须只看**本次要处理的段**，不能拿整段提示词扫 id。
+    假模型 / 计数用例必须只看**本次要处理的那一段**，不能拿整段提示词扫 id。
     """
     return prompt.rsplit("本次给你第 ", 1)[-1]
 
 
 def prompt_ids(prompt: str) -> list[str]:
-    """本次这一批的段落 id（从批头之后扫，全文块不算）。"""
-    return PROMPT_PARAGRAPH_RE.findall(batch_text(prompt))
+    """本次这一次请求的段落 id（从段头之后扫，全文块不算）。"""
+    return PROMPT_PARAGRAPH_RE.findall(request_text(prompt))
 
 #: 假模型给每段的决策：``expand`` / ``compress`` 走改写正文，``illustrate`` 走 ``figure``
 FAKE_ACTIONS = {
@@ -353,37 +353,35 @@ def test_plan_decisions_covers_every_paragraph(fake_chat_client) -> None:
     assert all("deferred" not in d.to_record() for d in decisions), "deferred 记在 changes.json，不污染 decisions schema"
 
 
-def test_plan_decisions_merges_paragraphs_into_few_requests(fake_chat_client) -> None:
-    """25 段式的材料不能一段一次请求：字符数够小的时候要合并成一批。"""
-    doc = build_doc(FAKE_SOURCE)
-    client = fake_chat_client(handler=fake_handler_for(doc))
-    _decisions, _degraded, meta = planDecisions(
-        doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=10000
-    )
-    assert meta["request_count"] == 1, "合并请求失效（每段都单独发了一次？）"
-    assert len(client.calls) == 1
-
 
 def test_plan_decisions_fills_missing_with_visible_degradation(fake_chat_client) -> None:
+    """模型回了**别的段**的决策 ⇒ 这一段算「没拿到决策」：补 keep + 低置信度 + 可见降级。
+
+    逐段模式下「漏段」的表现与分批不同：一次请求只问一段，模型却答了别的 id（`p999`），
+    这一段就等于没拿到决策——硬校验会先把它挡下来（`_paragraph_problems`），
+    重试用尽后按保持原文处理并进 ``unplanned``（退出码 6 的证据）。
+    """
     doc = build_doc(FAKE_SOURCE)
 
     def handler(messages: list[dict[str, str]]) -> str:
-        ids = prompt_ids(messages[-1]["content"])
         return json.dumps(
             {
                 "decisions": [
-                    {"paragraph": ids[0], "action": "keep", "why": {"profile": [], "note": "只回第一段"}, "confidence": 0.9}
+                    {"paragraph": "p999", "action": "keep", "why": {"profile": [], "note": "答错段"}, "confidence": 0.9}
                 ]
             },
             ensure_ascii=False,
         )
 
     client = fake_chat_client(handler=handler)
-    decisions, degraded, _meta = planDecisions(doc, None, {"reader": "tester"}, client, source_id="fake-doc")
+    decisions, degraded, meta = planDecisions(
+        doc, None, {"reader": "tester"}, client, source_id="fake-doc", validation_retries=0
+    )
     assert len(decisions) == len(doc["paragraphs"])
-    assert [d.action for d in decisions[1:]] == ["keep"] * (len(decisions) - 1)
-    assert all(d.confidence == 0.0 for d in decisions[1:])
-    assert sum("没有给出这段的决策" in item for item in degraded) == len(decisions) - 1
+    assert all(d.action == "keep" for d in decisions)
+    assert all(d.confidence == 0.0 for d in decisions), "没拿到决策的段一律低置信度"
+    assert meta["unplanned_paragraphs"] == [p["id"] for p in doc["paragraphs"]]
+    assert any("没有给出这一段的决策" in item for item in degraded), degraded
 
 
 def test_plan_decisions_model_failure_degrades_visibly(fake_chat_client) -> None:
@@ -399,22 +397,24 @@ def test_plan_decisions_model_failure_degrades_visibly(fake_chat_client) -> None
     assert any("已试 1 次，末次 UNKNOWN" in item for item in degraded), degraded
 
 
-def test_batch_with_unparsable_output_is_degraded_not_a_batch_failure(
+def test_unparsable_output_is_degraded_not_a_request_failure(
     dirs: SimpleNamespace, fake_chat_client
 ) -> None:
-    """模型**答了**但输出不成结构：与迁移前同口径——不算批次失败，但那些段确实没被改写。
+    """模型**答了**但输出读不通：每段都进 ``unplanned`` + 可见降级，退出码 6；正文保持原文。
 
-    「模型没答上来」（批次调用失败 → ``model_errors``）与「答了但没法用」（解析失败 →
-    只记可见降级 + ``unplanned_paragraphs``）是两条不同的路；后者同样以退出码 6 收尾。
+    逐段模式下「读不通」就是这一次请求失败（``model_errors`` 留证 + 该段进 ``unplanned``），
+    两种证据都在，绝不写成成功。
     """
     doc = write_fake_doc(dirs)
     client = fake_chat_client(handler=lambda _messages: "模型说了些废话，没有 JSON")
     outcome = fake_run(dirs, client)
 
-    assert outcome.model_errors == [], "解析失败不是「批次调用失败」，不该进 model_errors"
+    assert outcome.model_errors, "解析失败要留「这一次请求没成」的证据"
+    assert {pid for item in outcome.model_errors for pid in item["paragraphs"]} == {
+        p["id"] for p in doc["paragraphs"]
+    }
     assert outcome.unplanned_paragraphs == [p["id"] for p in doc["paragraphs"]]
     assert any("无法解析" in item for item in outcome.degraded), outcome.degraded
-    assert any("没有给出这段的决策" in item for item in outcome.degraded)
     assert outcome.incomplete is True
     # 这次调用确实发生了（账目在），只是输出没法用
     assert len(outcome.decisions) == len(doc["paragraphs"])
@@ -501,19 +501,19 @@ def test_rewrite_prompt_is_byte_identical_to_the_direct_builder(fake_chat_client
 
     doc = build_doc(FAKE_SOURCE)
     client = fake_chat_client(handler=fake_handler_for(doc))
-    # 合并成一批，一次比对整篇
-    planDecisions(doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=10000)
+    # 逐段模式：第一次请求就是第 1 段，拿它比对（段号位与逐段时逐字一致）
+    planDecisions(doc, None, {"reader": "tester"}, client, source_id="fake-doc", concurrency=1)
 
     expected = build_rewrite_messages(
         "fake-doc",
-        doc["paragraphs"],
+        doc["paragraphs"][:1],
         profile_block=_format_profile_block("tester", {"reader": "tester"}, []),
         background_block="",
         concept_block=_format_concept_block("fake-doc", None),
         # rewrite-v7：正文全文进「按材料变」的那一段，planDecisions 会带上它
         full_text_block=format_paragraph_block(doc["paragraphs"]),
         start=1,
-        end=len(doc["paragraphs"]),
+        end=1,
         total=len(doc["paragraphs"]),
     )
     assert client.calls[0] == expected, "迁移后提示词不再与业务侧直接拼的逐字相同"
@@ -686,7 +686,7 @@ def test_illustration_block_reaches_the_prompt_from_the_inventory(fake_chat_clie
         "p004 对比：两种口径并列更适合画图"
     )
     client = fake_chat_client(handler=fake_handler_for(doc))
-    planDecisions(doc, inventory, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=10000)
+    planDecisions(doc, inventory, {"reader": "tester"}, client, source_id="fake-doc", concurrency=1)
     prompt = client.calls[0][-1]["content"]
     assert expected_section in prompt
     assert prompt.index("材料：《fake-doc》") < prompt.index("概念清单：") < prompt.index(expected_section)
@@ -694,7 +694,7 @@ def test_illustration_block_reaches_the_prompt_from_the_inventory(fake_chat_clie
     # 没有候选（如空清单）时不插块：与不传该形参逐字相同
     bare = fake_chat_client(handler=fake_handler_for(doc))
     planDecisions(doc, {"concepts": [], "illustration_candidates": []}, {"reader": "tester"}, bare,
-                  source_id="fake-doc", max_chars_per_batch=10000)
+                  source_id="fake-doc", concurrency=1)
     assert ILLUSTRATION_HEAD not in bare.calls[0][-1]["content"]
 
 
@@ -767,28 +767,6 @@ class _FlakyChatClient(FakeChatClient):
         return await super().arequest_once(request)
 
 
-def test_first_batch_warms_the_prefix_serially_before_the_rest_go_parallel() -> None:
-    """先串行跑第 1 批（建前缀缓存），再并发跑其余批次（并发上限仍是 4）。"""
-    doc = build_doc(FAKE_SOURCE)
-    client = _RecordingClient(handler=lambda ids: _keep_decisions(ids))
-    decisions, _degraded, meta = planDecisions(
-        doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=1
-    )
-
-    assert meta["request_count"] == len(doc["paragraphs"]) == 7, "每段一批，才看得出顺序与并发"
-    starts = [event for event in client.events if event[0] == "start"]
-    assert "p001" in starts[0][1], "第 1 批（含 p001）必须最先发——预热批按段序取第一批"
-
-    first_end = client.events.index(("end", starts[0][1]))
-    later_start = min(index for index, event in enumerate(client.events) if event[0] == "start" and index > 0)
-    assert first_end < later_start, "第 1 批必须**跑完**再发其余批次（否则 6 批同时首发，谁都吃不到新缓存）"
-    assert 2 <= client.max_active <= 4, f"其余批次应当并发（≤4），实测峰值 {client.max_active}"
-    assert [decision.paragraph for decision in decisions] == [p["id"] for p in doc["paragraphs"]]
-    # 逐批尝试账 + 多批汇总：7 批各一次、没有重试
-    assert len(meta["attempts"]) == 7, meta["attempts"]
-    assert all(len(entry["attempts"]) == 1 for entry in meta["batch_usage"])
-    assert meta["retry_account"] == {"tool": "rewrite_batch", "requests": 7, "retries": 0, "codes": []}
-
 
 def test_plan_decisions_works_inside_a_running_event_loop() -> None:
     """在**运行中的事件循环**里调用同步的 ``planDecisions``：正常完成，不出现 ``asyncio.run`` 降级。
@@ -796,7 +774,7 @@ def test_plan_decisions_works_inside_a_running_event_loop() -> None:
     写法就是将来 async 调用方（HTTP 路由）的样子：同步用例里 ``asyncio.run(_scenario())``，
     ``_scenario`` 内部直接调同步的 ``planDecisions``。
 
-    修复前（预热批与「检测到运行中事件循环 → 退回全串行」的老分支）这里 7 批**全部**降级成
+    修复前（「检测到运行中事件循环 → 退回调用线程里直接调」的老分支）这里 7 次请求**全部**降级成
     ``RuntimeError: asyncio.run() cannot be called from a running event loop``：
     ``meta.model_errors`` 写满 7 条、7 段全进 ``meta.unplanned_paragraphs``、置信度全 0、
     ``retry_account.requests`` 是 0（一个请求都没发出去）、CLI 以退出码 6 结束，
@@ -817,7 +795,7 @@ def test_plan_decisions_works_inside_a_running_event_loop() -> None:
 
     async def _scenario():
         assert asyncio.get_running_loop() is not None, "这条用例的意义就在于「调用方已有事件循环」"
-        return planDecisions(doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=1)
+        return planDecisions(doc, None, {"reader": "tester"}, client, source_id="fake-doc")
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -827,25 +805,24 @@ def test_plan_decisions_works_inside_a_running_event_loop() -> None:
     assert not any("asyncio.run() cannot be called" in item for item in degraded), degraded
     assert not any("RuntimeError" in item for item in degraded), degraded
     assert not [item for item in caught if "never awaited" in str(item.message)], "照旧会有没 await 的协程被丢掉"
-    # ② 全部段落都拿到了模型决策：没有批次失败、没有漏段
+    # ② 全部段落都拿到了模型决策：没有请求失败、没有漏段
     assert meta["model_errors"] == [], meta["model_errors"]
     assert meta["unplanned_paragraphs"] == []
     assert meta["rewrite_incomplete"] is False
     assert [decision.paragraph for decision in decisions] == [p["id"] for p in doc["paragraphs"]]
     assert [decision.confidence for decision in decisions] == [0.8] * 7, "每段都拿到模型给的决策（不是降级补的 keep）"
-    # ③ 账目与同步路径逐字一致：7 批各一次首发的尝试账 + 一条汇总，一个请求都没丢
+    # ③ 账目与同步路径逐字一致：7 次请求各一次首发的尝试账 + 一条汇总，一个请求都没丢
     assert len(meta["attempts"]) == 7 and len(meta["batch_usage"]) == 7
     assert all(len(entry["attempts"]) == 1 for entry in meta["batch_usage"])
     assert meta["retry_account"] == {"tool": "rewrite_batch", "requests": 7, "retries": 0, "codes": []}
-    # ④ 所有批次（含第 1 批预热）都在工作线程里跑：调用线程里没有运行中的事件循环，asyncio.run 才成立
+    # ④ 所有请求都在工作线程里跑：调用线程里没有运行中的事件循环，asyncio.run 才成立
     assert len(calls) == 7
-    assert "p001" in calls[0][1], "预热批仍是最先发的那一批"
-    assert all(ident != caller_thread for ident, _ids in calls), "有批次跑在调用线程上——事件循环内调用会立刻退化成降级"
-    assert len({ident for ident, ids in calls if "p001" not in ids}) <= 4, "其余批次的线程数不超过并发上限 4"
+    assert all(ident != caller_thread for ident, _ids in calls), "有请求跑在调用线程上——事件循环内调用会立刻退化成降级"
+    assert len({ident for ident, _ids in calls}) <= 4, "并发线程数不超过上限 4"
 
 
-def test_warmup_batch_failure_degrades_visibly_without_blocking_the_rest() -> None:
-    """预热批失败按既有降级路径处理：只影响它自己那几段，其余批次照跑。"""
+def test_one_failing_request_degrades_visibly_without_blocking_the_rest() -> None:
+    """一次请求失败只影响它自己那一段：其余段落照跑（逐段模式没有「连坐」）。"""
     doc = build_doc(FAKE_SOURCE)
 
     def handler(ids: list[str]) -> str:
@@ -855,19 +832,19 @@ def test_warmup_batch_failure_degrades_visibly_without_blocking_the_rest() -> No
 
     client = _RecordingClient(handler=handler, delay=0.0)
     decisions, degraded, meta = planDecisions(
-        doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=1
+        doc, None, {"reader": "tester"}, client, source_id="fake-doc"
     )
 
     assert meta["model_errors"] and meta["model_errors"][0]["batch"] == "第 1–1 段"
     assert meta["model_errors"][0]["paragraphs"] == ["p001"]
     assert meta["rewrite_incomplete"] is True
     assert any("模型调用失败" in item for item in degraded)
-    # 只有第 1 批那 1 段被迫 keep（confidence 0），其余 6 段是模型给的决策
+    # 只有 p001 那一段被迫 keep（confidence 0），其余 6 段是模型给的决策
     assert [d.confidence for d in decisions] == [0.0, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8]
 
 
-def test_batch_usage_records_cached_tokens_per_request_and_sums_them() -> None:
-    """逐批缓存命中量：嵌套字段与扁平字段都认；没上报的批次不写这个键。"""
+def test_per_request_usage_records_cached_tokens_and_sums_them() -> None:
+    """逐次请求的缓存命中量：嵌套字段与扁平字段都认；没上报的那一次不写这个键。"""
     doc = build_doc(FAKE_SOURCE)
     usages: dict[str, dict[str, Any] | None] = {
         "p001": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
@@ -885,7 +862,7 @@ def test_batch_usage_records_cached_tokens_per_request_and_sums_them() -> None:
             return _RecordingReply(text=_keep_decisions(ids), usage=usages.get(ids[0]))
 
     _decisions, _degraded, meta = planDecisions(
-        doc, None, {"reader": "tester"}, _UsageClient(), source_id="fake-doc", max_chars_per_batch=1
+        doc, None, {"reader": "tester"}, _UsageClient(), source_id="fake-doc", concurrency=1
     )
 
     usage = meta["usage"]
@@ -893,11 +870,11 @@ def test_batch_usage_records_cached_tokens_per_request_and_sums_them() -> None:
     assert usage["prompt_tokens"] == 300 and usage["completion_tokens"] == 30 and usage["total_tokens"] == 330
     assert usage["cached_tokens"] == 0 + 640 + 512, "嵌套 + 扁平两种字段都要累加"
 
-    by_batch = {item["batch"]: item for item in meta["batch_usage"]}
-    assert by_batch["第 1–1 段"]["cached_tokens"] == 0
-    assert by_batch["第 2–2 段"]["cached_tokens"] == 640
-    assert by_batch["第 3–3 段"]["cached_tokens"] == 512
-    assert "cached_tokens" not in by_batch["第 4–4 段"], "没上报就不写这个键（0 与没上报分得开）"
+    by_request = {item["batch"]: item for item in meta["batch_usage"]}
+    assert by_request["第 1–1 段"]["cached_tokens"] == 0
+    assert by_request["第 2–2 段"]["cached_tokens"] == 640
+    assert by_request["第 3–3 段"]["cached_tokens"] == 512
+    assert "cached_tokens" not in by_request["第 4–4 段"], "没上报就不写这个键（0 与没上报分得开）"
 
 
 def test_usage_cached_tokens_is_null_when_gateway_reports_nothing(fake_chat_client) -> None:
@@ -909,26 +886,28 @@ def test_usage_cached_tokens_is_null_when_gateway_reports_nothing(fake_chat_clie
 
 
 # ------------------------------------------------------------ 反向验证：重试账 --
-def test_batch_retry_is_accounted_per_batch_and_in_the_summary(fake_chat_client) -> None:
-    """反向验证（改写侧）：第 1 次 503、第 2 次成功 → 逐批两条、汇总 requests=2 / retries=1。
+def test_retry_is_accounted_per_request_and_in_the_summary(fake_chat_client) -> None:
+    """反向验证（改写侧）：第一次 503、第二次成功 → 这一次请求留两条尝试账，汇总 requests=8 / retries=1。
 
-    合并成一批（``max_chars_per_batch=10000``）才有确定的「第 1 次调用」。
+    ``RetryPolicy`` 给「1 次重试 + 退避 0 ms」：能考出逐次的重试账，而用例不必真的等退避。
     """
     doc = build_doc(FAKE_SOURCE)
     client = _FlakyChatClient(handler=fake_handler_for(doc), failures=1)
     decisions, _degraded, meta = planDecisions(
-        doc, None, {"reader": "tester"}, client, source_id="fake-doc", max_chars_per_batch=10000
+        doc, None, {"reader": "tester"}, client, source_id="fake-doc", concurrency=1
     )
 
-    assert client.tries == 2, "第一次 503 就该再试一次"
-    assert len(meta["batch_usage"]) == 1
+    assert client.tries == 8, "第一次 503 就该再试一次（7 段 + 1 次重试）"
+    assert len(meta["batch_usage"]) == len(doc["paragraphs"]), "每段一条请求账"
     attempts = meta["batch_usage"][0]["attempts"]
     assert [item["try"] for item in attempts] == [1, 2]
     assert attempts[0]["code"] == "SERVER" and attempts[0]["delay_ms"] == 0
     assert attempts[1]["code"] is None
-    assert meta["attempts"] == attempts, "meta.attempts 是逐批账的拼接"
-    assert meta["retry_account"] == {"tool": "rewrite_batch", "requests": 2, "retries": 1, "codes": ["SERVER"]}
-    # 重试没有把产物写坏：决策照样每段一条（这一批全部 keep）
+    assert meta["attempts"] == [item for entry in meta["batch_usage"] for item in entry["attempts"]], (
+        "meta.attempts 是逐次账的拼接"
+    )
+    assert meta["retry_account"] == {"tool": "rewrite_batch", "requests": 8, "retries": 1, "codes": ["SERVER"]}
+    # 重试没有把产物写坏：决策照样每段一条（全部 keep）
     assert [decision.paragraph for decision in decisions] == [p["id"] for p in doc["paragraphs"]]
     assert meta["model_errors"] == [] and meta["unplanned_paragraphs"] == []
 
@@ -954,11 +933,12 @@ def test_run_rewrite_writes_cached_tokens_into_both_artifacts(
     decisions_payload = read_json(outcome.decisions_path)
     changes_payload = read_json(outcome.changes_path)
     for payload in (decisions_payload, changes_payload):
-        assert payload["meta"]["usage"]["cached_tokens"] == 40
-        assert payload["meta"]["usage"]["prompt_tokens"] == 50
+        # 逐段模式：每段一次请求，合计 = 40 × 段数；单次明细仍是 40
+        assert payload["meta"]["usage"]["cached_tokens"] == 40 * 7
+        assert payload["meta"]["usage"]["prompt_tokens"] == 50 * 7
         assert payload["meta"]["batch_usage"][0]["cached_tokens"] == 40
     # 命令行上也要看得见（人读的一行账）
-    assert "前缀缓存命中 40" in outcome.usage_note
+    assert "前缀缓存命中 280" in outcome.usage_note
 
 
 # ------------------------------------------------------------------ run_rewrite --
@@ -1002,14 +982,14 @@ def test_run_rewrite_writes_three_artifacts(dirs: SimpleNamespace, fake_chat_cli
     # 段数记在**两份**产物的 meta 里（2026-10-13 复核修复 F5：changes.json 之前缺这一格）
     assert decisions_payload["meta"]["paragraph_count"] == len(doc["paragraphs"])
     assert changes_payload["meta"]["paragraph_count"] == len(doc["paragraphs"])
-    # 记账落两份产物（PLAN-llm-tools §3.4）：逐次尝试 + 汇总，逐批明细里也有这一批的账
+    # 记账落两份产物（PLAN-llm-tools §3.4）：逐次尝试 + 汇总，逐段明细里也有这一段那一次的账
     for payload in (decisions_payload, changes_payload):
         meta = payload["meta"]
-        assert [item["tool"] for item in meta["attempts"]] == ["rewrite_batch"]
+        assert [item["tool"] for item in meta["attempts"]] == ["rewrite_batch"] * len(doc["paragraphs"])
         assert meta["attempts"][0]["code"] is None
         assert meta["retry_account"] == {
             "tool": "rewrite_batch",
-            "requests": 1,
+            "requests": len(doc["paragraphs"]),
             "retries": 0,
             "codes": [],
         }
@@ -1159,7 +1139,7 @@ def test_compress_that_is_not_shorter_or_is_truncated_is_degraded(
 
 
 def test_compress_without_a_rewrite_text_falls_back_to_keep(dirs: SimpleNamespace, fake_chat_client) -> None:
-    """模型说 compress 却没给压缩稿 → 退回 ``keep`` + 可见降级（不留「compress 但正文没变」的假动作）。"""
+    """模型说 compress 却没给压缩稿 → 硬校验挡下、退回 ``keep`` + 可见降级（不留「compress 但正文没变」的假动作）。"""
     doc = write_fake_doc(dirs)
     outcome = fake_run(dirs, fake_chat_client(handler=fake_handler(compressed_text="")))
 
@@ -1169,14 +1149,17 @@ def test_compress_without_a_rewrite_text_falls_back_to_keep(dirs: SimpleNamespac
     assert len(split_rewritten_blocks(outcome.rewritten_markdown)) == len(doc["paragraphs"])
     blocks = split_rewritten_blocks(outcome.rewritten_markdown)
     assert blocks[5] == doc["paragraphs"][5]["text"], "退回 keep 后正文就是原文"
-    assert any(line.startswith("p006：") and "没有给压缩稿" in line for line in outcome.degraded), outcome.degraded
+    assert any(line.startswith("p006：") and "没有给改写正文" in line for line in outcome.degraded), outcome.degraded
+    # 逐段模式的硬校验把这一次请求判成「没通过」：该段进 unplanned（退出码 6 的证据）
+    assert outcome.unplanned_paragraphs == ["p006"], outcome.unplanned_paragraphs
     assert outcome.fidelity["paragraphs_match_source"] is True
 
 
-def test_compress_tampering_a_fact_anchor_is_caught_by_check(dirs: SimpleNamespace, fake_chat_client) -> None:
-    """负向对照（契约 §11.2）：压缩稿把数字改坏 → 事实锚必须报错并点名段 id。
+def test_compress_tampering_a_fact_anchor_is_blocked_before_writing(dirs: SimpleNamespace, fake_chat_client) -> None:
+    """负向对照（契约 §11.2）：压缩稿把数字改坏 → **落盘前**就被硬校验拦下，点名段 id 且不入稿。
 
-    压缩**不放宽**任何校验：走现成的 ``check_fidelity``，与 expand 同一条底线。
+    压缩**不放宽**任何校验：逐段模式用与 ``check_fidelity`` 同一套事实锚判据（``_paragraph_problems``），
+    改坏数字的压缩稿过不了校验 ⇒ 该段保持原文 + ``unplanned``（退出码 6），改写稿里一个字都不落。
     """
     write_fake_doc(dirs, with_concepts=False)
     mangled = "马克思在 1858 年写的《政治经济学批判》里，开头就是“庞大的商品堆积”。"
@@ -1188,17 +1171,18 @@ def test_compress_tampering_a_fact_anchor_is_caught_by_check(dirs: SimpleNamespa
         handler=fake_handler(actions={"p005": "compress"}, compressed_text=mangled, expand_ids=())
     )
     outcome = fake_run(dirs, client)
-    assert {c["paragraph"]: c["action"] for c in outcome.changes}["p005"] == "compress"
+    assert {c["paragraph"]: c["action"] for c in outcome.changes}["p005"] == "keep", (
+        "篡改事实锚的压缩稿不许落成 compress"
+    )
+    assert "p005" in outcome.unplanned_paragraphs
+    assert any("p005" in item and "1859" in item for item in outcome.degraded), outcome.degraded
 
     written = (dirs.data / "fake-doc" / "rewritten.md").read_text(encoding="utf-8")
-    assert "1858" in written and "1859" not in written, "注入未落到改写稿上"
-
+    assert "1858" not in written, "被拦下的稿子不许进改写稿"
+    assert source in written, "这一段应当保持原文"
+    # 产物里没有可校验的越界正文 ⇒ 沿用 check 的同一套判据也是通过的
     checked = check_fidelity("fake-doc", dirs.data)
-    problems = fidelity_problems(checked)
-    assert problems, "压缩稿改了数字却没报错"
-    assert any("p005" in problem for problem in problems), problems
-    assert any("1859" in problem for problem in problems), problems
-    assert checked.checked is False
+    assert fidelity_problems(checked) == []
 
 
 # ------------------------------- 配图动作（illustrate，同上 §4.1 / §4.2） --
@@ -1698,7 +1682,7 @@ def test_check_fidelity_catches_quote_and_book_and_missing_paragraph(dirs: Simpl
 
 
 # ------------------------------------------------------------------------ CLI --
-def test_usage_summary_prints_batches_and_the_real_request_count() -> None:
+def test_usage_summary_prints_requests_and_the_real_request_count() -> None:
     """命令行那行账同时给出**批数**与**真实请求数 / 重试次数**（2026-10-13 复核修复 P1b）。
 
     ``usage.requests`` 是**批数**（既有字段语义，不许改）；真相在 ``retry_account.requests``
@@ -1716,38 +1700,37 @@ def test_usage_summary_prints_batches_and_the_real_request_count() -> None:
         },
         {"tool": "rewrite_batch", "requests": 6, "retries": 3, "codes": ["SERVER"]},
     )
-    assert line.startswith("请求 6 次（3 批；其中重试 3 次）；"), line
+    assert line.startswith("请求 6 次（3 段；其中重试 3 次）；"), line
     assert "tokens：prompt 10 / completion 20 / 合计 30" in line
 
-    # 没有重试时两个数相等，也要把「批数」说清楚（免得被读成 6 次 HTTP）
+    # 没有重试时两个数相等，也要把「条数」说清楚（免得被读成 6 次 HTTP）
     plain = _usage_summary({"requests": 2, "total_tokens": 5}, {"requests": 2, "retries": 0, "codes": []})
-    assert plain.startswith("请求 2 次（2 批；其中重试 0 次）；")
+    assert plain.startswith("请求 2 次（2 段；其中重试 0 次）；")
 
-    # 没有逐次记账（外部手工拼的 usage）时**不许**把批数当请求数报
+    # 没有逐次记账（外部手工拼的 usage）时**不许**把条数当请求数报
     fallback = _usage_summary({"requests": 3})
-    assert "未记账" in fallback and "3 批" in fallback
+    assert "未记账" in fallback and "3 段" in fallback
 
 
-def test_cli_rewrite_line_shows_batches_and_real_requests_on_a_retry(
+def test_cli_rewrite_line_shows_requests_and_real_requests_on_a_retry(
     run_cli, rewrite_env: SimpleNamespace, sample_fake_handler
 ) -> None:
-    """端到端一次：首发 503 + 重试成功 → CLI 打「请求 2 次（1 批；其中重试 1 次）」。
+    """端到端一次：首发 503 + 重试成功 → CLI 打「请求 7 次（6 段；其中重试 1 次）」。
 
-    产物里 ``usage.requests`` 仍是**批数**（1），``retry_account.requests`` 才是真实 HTTP 次数（2）。
+    产物里 ``usage.requests`` 仍是**请求条数**（6 段 = 6 条），``retry_account.requests`` 才是真实 HTTP 次数（7）。
     """
     client = _FlakyChatClient(handler=sample_fake_handler, failures=1)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default"
     )
 
     assert code == EXIT_OK, output
-    assert "请求 2 次（1 批；其中重试 1 次）" in output, output
-    assert client.tries == 2, "重试确实发生了（否则这条断言没意义）"
+    assert "请求 7 次（6 段；其中重试 1 次）" in output, output
+    assert client.tries == 7, "重试确实发生了（否则这条断言没意义）"
 
     payload = json.loads((rewrite_env.target / "decisions.json").read_text(encoding="utf-8"))
-    assert payload["meta"]["usage"]["requests"] == 1, "usage.requests 仍是批数（既有语义不动）"
-    assert payload["meta"]["retry_account"]["requests"] == 2
+    assert payload["meta"]["usage"]["requests"] == 6, "usage.requests 是请求条数（既有语义不动）"
+    assert payload["meta"]["retry_account"]["requests"] == 7
     assert payload["meta"]["retry_account"]["retries"] == 1
 
 
@@ -1756,9 +1739,8 @@ def test_cli_rewrite_writes_artifacts_and_check_passes(
 ) -> None:
     client = fake_chat_client(handler=sample_fake_handler)
 
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default"
     )
     assert code == EXIT_OK, output
     assert "decisions.json" in output and "rewritten.md" in output and "changes.json" in output
@@ -1829,8 +1811,7 @@ def test_cli_check_negative_number_tampering(
         )
 
     client = fake_chat_client(handler=handler)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的批次账）
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
     assert code == EXIT_OK, output
 
     # 只在临时副本上注入缺陷（交付产物本身不动）
@@ -1913,10 +1894,12 @@ def test_rerun_only_touches_the_target_paragraphs(dirs: SimpleNamespace, fake_ch
     assert targets.reason == "only" and targets.paragraphs == ["p002", "p006"]
     outcome = run_rewrite("fake-doc", dirs.data, dirs.profiles, "local-default", client, targets=targets)
 
-    # ① 假模型只收到目标段，一个批次（段号仍是全篇序号：交集的首末下标 2–6）
-    assert len(client.calls) == 1
+    # ① 假模型只收到目标段：一段一次请求（段号仍是全篇序号：2 与 6）
+    assert len(client.calls) == 2
     assert sorted(_prompt_ids(client.calls)) == ["p002", "p006"]
-    assert "本次给你第 2–6 段" in client.calls[0][-1]["content"]
+    # 并发发请求时到发起顺序不保证，只钉「两条请求各自只带自己的段」
+    prompts = "\n".join(call[-1]["content"] for call in client.calls)
+    assert "本次给你第 2–2 段" in prompts and "本次给你第 6–6 段" in prompts
 
     # ② 未重跑段逐字节不变；目标段按本次结果落盘
     blocks = _blocks_of(dirs)
@@ -1952,21 +1935,22 @@ def test_rerun_only_touches_the_target_paragraphs(dirs: SimpleNamespace, fake_ch
     assert rerun["reason"] == "only"
     assert rerun["requested"] == {"only": ["p002", "p006"], "retry_failed": False, "from_signals": False}
     assert rerun["paragraphs"] == ["p002", "p006"]
-    assert rerun["batches"] == 1
+    assert rerun["batches"] == 2, "batches 是既有键名，语义 = 本次发出的请求条数（逐段 = 目标段数）"
     assert rerun["previous_generated_at"] == first_meta["generated_at"]
     assert meta["rerun"] == _read_payload(dirs, "changes.json")["meta"]["rerun"], "两份产物的重跑留痕要一致"
     history = meta["rerun_history"]
     assert len(history) == 1
-    assert history[0]["usage"]["requests"] == 1, "账记本次"
-    assert history[0]["retry_account"] == {"tool": "rewrite_batch", "requests": 1, "retries": 0, "codes": []}
+    assert history[0]["usage"]["requests"] == 2, "账记本次（两段 ⇒ 两次请求）"
+    assert history[0]["retry_account"] == {"tool": "rewrite_batch", "requests": 2, "retries": 0, "codes": []}
     # ⑥ 账记本次；计数按合并后全量重算
-    assert meta["usage"]["requests"] == 1 and meta["batch_usage"][0]["batch"] == "第 2–6 段"
+    assert meta["usage"]["requests"] == 2
+    assert [entry["batch"] for entry in meta["batch_usage"]] == ["第 2–2 段", "第 6–6 段"]
     assert meta["action_counts"] == {"expand": 1, "compress": 1, "keep": 4, "illustrate": 1}
     assert meta["paragraph_count"] == len(order)
     # 局部重跑路径同样要在 changes.json 的 meta 里写上段数（F5：整篇与局部两条路径口径一致）
     assert _read_payload(dirs, "changes.json")["meta"]["paragraph_count"] == len(order)
     assert outcome.rerun_targets == ["p002", "p006"]
-    assert outcome.batch_count == 1
+    assert outcome.batch_count == 2, "batch_count 是既有键名，语义 = 本次请求条数"
 
 
 def test_rerun_appends_one_history_entry_per_run(dirs: SimpleNamespace, fake_chat_client) -> None:
@@ -1994,7 +1978,6 @@ def test_rerun_keeps_the_scheduling_fields_in_the_merged_meta(
         dirs.profiles,
         "local-default",
         fake_chat_client(handler=fake_handler_for(doc)),
-        per_paragraph=True,
         concurrency=1,
         validation_retries=2,
     )
@@ -2006,7 +1989,6 @@ def test_rerun_keeps_the_scheduling_fields_in_the_merged_meta(
         "local-default",
         fake_chat_client(handler=fake_handler_for(doc)),
         targets=targets,
-        per_paragraph=True,
         concurrency=1,
         validation_retries=2,
     )
@@ -2241,8 +2223,7 @@ def test_rerun_resets_fidelity_after_a_passing_check(
 ) -> None:
     """负向对照（契约 §11.2）：``check`` 把 ``checked`` 写成 true 后，局部重跑必须重置为 false。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的产物与重跑口径）
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
     assert code == EXIT_OK, output
     code, output = run_cli_with_fake(run_cli, rewrite_env, client, "check", "sample")
     assert code == EXIT_OK, output
@@ -2250,7 +2231,7 @@ def test_rerun_resets_fidelity_after_a_passing_check(
     assert json.loads((rewrite_env.target / "changes.json").read_text(encoding="utf-8"))["fidelity"]["checked"] is True
 
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--batch", "--only", "p002"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--only", "p002"
     )
     assert code == EXIT_OK, output
     assert "局部重跑" in output and "p002" in output
@@ -2295,8 +2276,7 @@ def test_cli_retry_failed_with_nothing_to_do_writes_nothing(
 ) -> None:
     """``--retry-failed`` 目标为空：打印 + 退出码 0 + **不写盘、不调模型**（连配置都不需要）。"""
     client = fake_chat_client(handler=sample_fake_handler)
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是分批的产物与重跑口径）
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
+    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample")
     assert code == EXIT_OK, output
     before = _artifacts(rewrite_env.dirs, "sample")
     calls_before = len(client.calls)
@@ -2319,14 +2299,13 @@ def test_cli_retry_failed_clears_the_failures_and_the_exit_code_returns_to_zero(
     """退出码 6 只反映**合并后**的真实状态：把失败段补齐后回到 0（§6.2 第 8 条）。"""
 
     def failing(messages):  # noqa: ANN001
-        if "[p001] " in batch_text(messages[-1]["content"]):
+        if "[p001] " in request_text(messages[-1]["content"]):
             raise RuntimeError("这一批的网关抖了（回归用例假模型）")
         return sample_fake_handler(messages)
 
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例靠 --max-chars-per-batch 切小批）
     code, output = run_cli_with_fake(
         run_cli, rewrite_env, fake_chat_client(handler=failing),
-        "rewrite", "sample", "--batch", "--max-chars-per-batch", "40",
+        "rewrite", "sample",
     )
     assert code == EXIT_MODEL_PARTIAL, output
     meta = json.loads((rewrite_env.target / "decisions.json").read_text(encoding="utf-8"))["meta"]
@@ -2338,7 +2317,7 @@ def test_cli_retry_failed_clears_the_failures_and_the_exit_code_returns_to_zero(
 
     client = fake_chat_client(handler=sample_fake_handler)
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--batch", "--retry-failed", "--max-chars-per-batch", "40"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--retry-failed"
     )
     assert code == EXIT_OK, output
     assert "局部重跑" in output and "改写完成" in output
@@ -2412,7 +2391,7 @@ def test_per_paragraph_serial_sends_one_request_per_paragraph_in_order(fake_chat
 
     decisions, _degraded, meta = planDecisions(
         doc, None, {"reader": "tester"}, fake_chat_client(handler=handler),
-        source_id="fake-doc", per_paragraph=True, concurrency=1,
+        source_id="fake-doc", concurrency=1,
     )
     assert order == [p["id"] for p in doc["paragraphs"]]
     assert [d.paragraph for d in decisions] == [p["id"] for p in doc["paragraphs"]]
@@ -2439,7 +2418,7 @@ def test_per_paragraph_parallel_actually_overlaps(fake_chat_client) -> None:
     client = _RecordingClient(handler=handler, delay=0.02)
     decisions, _degraded, meta = planDecisions(
         doc, None, {"reader": "tester"}, client,
-        source_id="fake-doc", per_paragraph=True, concurrency=3,
+        source_id="fake-doc", concurrency=3,
     )
     assert client.max_active > 1, "并发没有生效"
     assert [d.paragraph for d in decisions] == [p["id"] for p in doc["paragraphs"]]
@@ -2468,7 +2447,7 @@ def test_per_paragraph_validation_retry_feeds_the_mismatch_back(fake_chat_client
 
     decisions, degraded, meta = planDecisions(
         doc, None, {"reader": "tester"}, fake_chat_client(handler=handler),
-        source_id="fake-doc", per_paragraph=True, concurrency=1, validation_retries=1,
+        source_id="fake-doc", concurrency=1, validation_retries=1,
     )
     assert len(prompts) == 2, "首发 + 1 次校验重试"
     assert "【校验反馈" in prompts[1] and "1696" in prompts[1]
@@ -2493,7 +2472,7 @@ def test_per_paragraph_exhausted_validation_keeps_source(fake_chat_client, dirs:
 
     outcome = run_rewrite(
         "fake-doc", dirs.data, dirs.profiles, "local-default", fake_chat_client(handler=handler),
-        per_paragraph=True, concurrency=1, validation_retries=1,
+        concurrency=1, validation_retries=1,
     )
     assert outcome.incomplete is True
     assert outcome.unplanned_paragraphs, "没通过校验的段必须进 unplanned"
@@ -2521,7 +2500,7 @@ def test_conversation_accumulates_previous_decisions_in_the_transcript(fake_chat
 
     decisions, _degraded, meta = planDecisions(
         doc, None, {"reader": "tester"}, fake_chat_client(handler=handler),
-        source_id="fake-doc", per_paragraph=True, conversation=True, concurrency=1,
+        source_id="fake-doc", conversation=True, concurrency=1,
         validation_retries=0,
     )
     assert [d.paragraph for d in decisions] == [p["id"] for p in doc["paragraphs"]]
@@ -2557,7 +2536,7 @@ def test_conversation_retry_keeps_the_bad_answer_and_feedback_in_context(fake_ch
 
     decisions, _degraded, meta = planDecisions(
         doc, None, {"reader": "tester"}, fake_chat_client(handler=handler),
-        source_id="fake-doc", per_paragraph=True, conversation=True, concurrency=1,
+        source_id="fake-doc", conversation=True, concurrency=1,
         validation_retries=1,
     )
     assert len(calls) == 2
@@ -2776,10 +2755,10 @@ def test_plan_missing_is_not_unplanned_and_keeps_the_exit_code(
         assert ids, "第一遍的提示词里应该有全篇段 id"
         return plan_handler(missing=(ids[-1],))(prompt)
 
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first",
+        "--per-paragraph",
     )
 
     assert code == EXIT_OK, output
@@ -2806,10 +2785,10 @@ def test_plan_first_rerun_with_only_reuses_the_stored_plan(
         plan_prompts.append(prompt)
         return plan_handler()(prompt)
 
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first",
+        "--per-paragraph",
     )
     assert code == EXIT_OK, output
     assert len(plan_prompts) == 1
@@ -2829,7 +2808,7 @@ def test_plan_first_rerun_with_only_reuses_the_stored_plan(
         "--reader",
         "local-default",
         "--plan-first",
-        "--batch",
+        "--per-paragraph",
         "--only",
         "p002",
     )
@@ -2895,10 +2874,10 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
         plan_prompts.append(prompt)
         return plan_handler(missing=("p002",))(prompt)
 
-    # 2026-11-06 起默认是 diff 对话，这里显式回到分批（用例钉的是两遍式在分批下的账）
     client = fake_chat_client(handler=two_pass_handler(plan, sample_fake_handler))
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first", "--batch"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--plan-first",
+        "--per-paragraph",
     )
     assert code == EXIT_OK, output
     assert len(plan_prompts) == 1
@@ -2914,7 +2893,7 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
         "--reader",
         "local-default",
         "--plan-first",
-        "--batch",
+        "--per-paragraph",
         "--only",
         "p002",
     )
@@ -2931,7 +2910,8 @@ def test_plan_not_applied_is_named_in_meta_and_on_the_command_line(
     # 再跑一段，这次**不带** --plan-first：旧计划里有 p001 ⇒ 照旧注入，命令行也说得清；
     # 上一轮「p002 注入不了」的点名必须被清掉（不许留成假账）
     code, output = run_cli_with_fake(
-        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--batch", "--only", "p001"
+        run_cli, rewrite_env, client, "rewrite", "sample", "--reader", "local-default", "--per-paragraph",
+        "--only", "p001",
     )
     assert code == EXIT_OK, output
     assert "沿用既有产物里第一遍的计划照旧注入第二遍" in output, output
@@ -3110,7 +3090,6 @@ def test_conversation_digest_keeps_the_shell_out_of_the_transcript(fake_chat_cli
         {"reader": "tester"},
         fake_chat_client(handler=handler_factory("on")),
         source_id="fake-doc",
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3131,7 +3110,6 @@ def test_conversation_digest_keeps_the_shell_out_of_the_transcript(fake_chat_cli
         {"reader": "tester"},
         fake_chat_client(handler=handler_factory("off")),
         source_id="fake-doc",
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3174,7 +3152,6 @@ def test_conversation_digest_is_rejected_before_any_request(
             dirs.profiles,
             "local-default",
             client,
-            per_paragraph=True,
             plan_first=True,
             conversation_digest=True,
         )
@@ -3214,7 +3191,6 @@ def test_plan_first_and_conversation_digest_can_be_combined(
         "local-default",
         client,
         plan_first=True,
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         conversation_digest=True,
@@ -3263,7 +3239,6 @@ def test_conversation_diff_puts_only_the_diff_in_the_transcript(fake_chat_client
         {"reader": "tester"},
         fake_chat_client(handler=handler_factory("on")),
         source_id="fake-doc",
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3287,7 +3262,6 @@ def test_conversation_diff_puts_only_the_diff_in_the_transcript(fake_chat_client
         {"reader": "tester"},
         fake_chat_client(handler=handler_factory("off")),
         source_id="fake-doc",
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3432,7 +3406,6 @@ def test_conversation_diff_is_rejected_before_any_request(
             dirs.profiles,
             "local-default",
             client,
-            per_paragraph=True,
             plan_first=True,
             conversation_diff=True,
         )
@@ -3447,7 +3420,6 @@ def test_conversation_diff_is_rejected_before_any_request(
             dirs.profiles,
             "local-default",
             client,
-            per_paragraph=True,
             conversation=True,
             concurrency=1,
             conversation_digest=True,
@@ -3469,7 +3441,6 @@ def test_conversation_diff_is_recorded_in_meta_only_when_on(
         dirs.profiles,
         "local-default",
         fake_chat_client(handler=fake_handler_for(doc)),
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3489,7 +3460,6 @@ def test_conversation_diff_is_recorded_in_meta_only_when_on(
         dirs.profiles,
         "local-default",
         fake_chat_client(handler=fake_handler_for(doc)),
-        per_paragraph=True,
         conversation=True,
         concurrency=1,
         validation_retries=0,
@@ -3508,7 +3478,6 @@ def test_cli_default_run_mode_is_the_diff_conversation() -> None:
     parser = build_parser()
 
     plain = parser.parse_args(["rewrite", "doc"])
-    assert plain.batch is False
     assert plain.per_paragraph is True and plain.conversation is True, "默认必须是逐段对话"
     assert plain.conversation_diff is True and plain.conversation_digest is False, "默认档只开 diff 回填"
 
@@ -3518,10 +3487,6 @@ def test_cli_default_run_mode_is_the_diff_conversation() -> None:
     # 显式摘要档仍在，且不叠加 diff（两者本来互斥）
     digest = parser.parse_args(["rewrite", "doc", "--per-paragraph", "--conversation", "--conversation-digest"])
     assert digest.conversation_digest is True and digest.conversation_diff is False
-    # 显式 --batch = 分批：四个跑法开关全关着（老的分批命令补这一个参数就回到原样）
-    batch = parser.parse_args(["rewrite", "doc", "--batch"])
-    assert batch.batch is True
-    assert not (batch.per_paragraph or batch.conversation or batch.conversation_digest or batch.conversation_diff)
 
 
 def test_cli_default_run_writes_the_diff_conversation_meta(
@@ -3544,46 +3509,3 @@ def test_cli_default_run_writes_the_diff_conversation_meta(
     # 上一轮回填进上下文的是 diff（不是整段 JSON）：第 2 轮的 assistant 消息就是它
     second_turn = client.calls[1][2]
     assert second_turn["role"] == "assistant" and second_turn["content"] == "p001 keep", second_turn
-
-
-def test_cli_batch_is_mutually_exclusive_with_the_run_mode_switches(
-    run_cli, rewrite_env: SimpleNamespace
-) -> None:
-    """``--batch`` 与四个跑法开关同时给 ⇒ 退出码 2 + 点名互斥项（不静默取其一）。"""
-    for flags in (
-        ("--per-paragraph",),
-        ("--per-paragraph", "--conversation"),
-        ("--per-paragraph", "--conversation", "--conversation-digest"),
-        ("--per-paragraph", "--conversation", "--conversation-diff"),
-    ):
-        code, output = run_cli(
-            "--data-dir",
-            str(rewrite_env.dirs.data),
-            "--config",
-            str(rewrite_env.config),
-            "rewrite",
-            "sample",
-            "--batch",
-            *flags,
-        )
-        assert code == EXIT_USAGE, (flags, output)
-        assert "互斥" in output and "--batch" in output, (flags, output)
-        assert not (rewrite_env.target / "rewritten.md").exists(), f"{flags}：用法错误不许写盘"
-
-
-def test_cli_batch_still_records_the_batch_planning_mode(
-    run_cli, rewrite_env: SimpleNamespace, fake_chat_client, sample_fake_handler
-) -> None:
-    """``--batch`` 跑出来的产物 meta 仍记分批（planning_mode: batch；没有 diff / 摘要那两个键）。"""
-    client = fake_chat_client(handler=sample_fake_handler)
-    code, output = run_cli_with_fake(run_cli, rewrite_env, client, "rewrite", "sample", "--batch")
-
-    assert code == EXIT_OK, output
-    assert len(client.calls) == 1, "6 段合成一批 ⇒ 一次请求（分批发请求才是老行为）"
-    assert "调度：逐段对话" not in output and "上下文 diff" not in output, output
-    meta = json.loads((rewrite_env.target / "decisions.json").read_text(encoding="utf-8"))["meta"]
-    assert meta["planning_mode"] == "batch"
-    assert meta["concurrency"] == 4, "分批的并发口径照旧（meta 里记 4）"
-    assert "conversation_diff" not in meta and "conversation_digest" not in meta
-
-
